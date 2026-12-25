@@ -101,7 +101,7 @@ def test_dry_run_changes_nothing(home):
 
 def test_full_setup_doctor_rerun_rotate_and_uninstall(home):
     result = home.setup("--folder", home.app, "--allow-send", "--events", "--bot", "my-bot", "--webhook-url", HOOK,
-                        "--connect-claude")
+                        "--connect-claude", "--connect-codex")
     assert result.returncode == 0, result.stdout + result.stderr
     keys = home.keys()
     assert set(keys) == {"sessions", "send", "events", "reply", "claude-claude", "webhook-my-bot"}
@@ -128,6 +128,7 @@ def test_full_setup_doctor_rerun_rotate_and_uninstall(home):
         assert httpx.post(f"http://127.0.0.1:{port}/mcp", json={}).status_code == 401
     doctor = home.run("doctor")
     assert doctor.returncode == 0, doctor.stdout
+    assert "Codex MCP server 'grokbot' is configured" in doctor.stdout
     for line in ("1 session(s) visible in 1 allowed folder(s)", "typing needs its own second key",
                  "account 'claude' may write to: my-bot", "the reply path works here", "No problems found."):
         assert line in doctor.stdout
@@ -530,3 +531,98 @@ def test_round_trip_through_a_mock_bot(home):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_connect_codex(home, custom):
+    import tomllib
+
+    folder = home.path / ("custom home" if custom else ".codex")
+    env = {"CODEX_HOME": str(folder)} if custom else {}
+    config = folder / "config.toml"
+    original = ""
+    if custom:
+        folder.mkdir(exist_ok=True)
+        original = ('# keep me\nmodel = "example"\nnotes = """\n[mcp_servers.grokbot]\n"""\n'
+                    '[mcp_servers.other]\ncommand = "example"\n')
+        config.write_text(original + '[mcp_servers.grokbot]\nurl = "old"\n[features]\nexample = true\n')
+        original += '[features]\nexample = true\n'
+    args = ("--no-service", "--connect-codex", "--account", "one", "--account", "two")
+    before = home.files()
+    assert home.setup(*args, "--dry-run", **env).returncode == 0
+    assert home.files() == before
+    result = home.setup(*args, **env)
+    assert result.returncode == 0, result.stderr
+    text = config.read_text()
+    servers = tomllib.loads(text)["mcp_servers"]
+    saved = json.loads((home.config / "setup.json").read_text())
+    assert saved["codex_connected"] == ["grokbot", "grokbot-two"]
+    for name, account in zip(saved["codex_connected"], ("one", "two")):
+        helper = home.config / f"claude-headers-{account}"
+        assert servers[name] == {"url": json.loads(installer.claude_server(home.config, saved, account))["url"],
+                                 "http_headers_helper": str(helper)}
+        assert helper.stat().st_mode & 0o777 == 0o700
+    keys = home.keys()
+    assert all(value not in text for value in keys.values())
+    assert home.setup(*args, **env).returncode == 0
+    assert config.read_text() == text
+    assert home.setup("--no-service", "--rotate-keys", **env).returncode == 0
+    assert home.keys()["claude-one"] != keys["claude-one"]
+    assert config.read_text() == text
+    assert home.run("uninstall", "--dry-run").returncode == 0
+    assert config.read_text() == text
+    assert home.run("--uninstall", "--yes").returncode == 0
+    assert config.read_text() == original
+
+
+def test_headers_helper_strict(tmp_path):
+    key = tmp_path / "key"
+    helper = tmp_path / "helper"
+    helper.write_text(installer.headers_script(key))
+    helper.chmod(0o700)
+
+    def run():
+        return subprocess.run([helper], capture_output=True)
+
+    for suffix in (b"", b"\n", b"\r\n"):
+        key.write_bytes(b"synthetic" + suffix)
+        key.chmod(0o600)
+        assert json.loads(run().stdout) == {"Authorization": "Bearer synthetic"}
+    for token in (b"", b"\n", b"synthetic\n\n", b"synthetic\nsecond", b"synthetic\r"):
+        key.write_bytes(token)
+        result = run()
+        assert result.returncode and not result.stdout
+    key.write_bytes(b"synthetic")
+    key.chmod(0o644)
+    assert run().returncode
+    key.chmod(0o600)
+    key.symlink_to(key.rename(tmp_path / "target"))
+    assert run().returncode
+
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_codex_requires_standalone_table_before_uninstall(home, inline):
+    args = ("--no-service", "--connect-codex")
+    assert home.setup(*args).returncode == 0
+    config = home.path / ".codex/config.toml"
+    original = config.read_text()
+    fields = original.splitlines()[1:]
+    if inline:
+        edited = "mcp_servers.grokbot = { " + ", ".join(fields) + " }\n"
+    else:
+        edited = "".join(f"mcp_servers.grokbot.{field}\n" for field in fields)
+    config.write_text(edited)
+    reconnect = home.setup(*args)
+    unit = home.units / installer.UNITS["messages"]
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("existing unit")
+    before = home.log("systemctl")
+    removal = home.run("uninstall", "--yes")
+    assert removal.returncode == 1 and "standalone" in removal.stderr
+    assert home.log("systemctl") == before
+    assert unit.read_text() == "existing unit"
+    assert config.read_text() == edited
+    assert reconnect.returncode == 1 and "standalone" in reconnect.stderr
+    config.write_text(original)
+    assert home.run("uninstall", "--yes").returncode == 0
+    assert not unit.exists()

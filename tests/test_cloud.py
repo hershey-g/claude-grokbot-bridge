@@ -15,7 +15,7 @@ import httpx
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
-from claude_grokbot_bridge import cloud, server
+from claude_grokbot_bridge import cloud, exclude, server
 from claude_grokbot_bridge.config import Config
 from claude_grokbot_bridge.federation import Peer, SEND_TOKEN_HEADER
 from .conftest import key, make_repo, TOKEN
@@ -98,6 +98,9 @@ def test_codex(cfg, run, env, resume):
         env_id=env,
         session_id="thread_1" if resume else None,
     )
+    assert "-c" not in run.call_args.args[0]
+    warning = result.pop("warning")
+    assert "local Grok Bot MCP" in warning and "report back automatically" in warning
     assert result == dict(
         session_id="thread_1", url=url, message="done", status="completed"
     )
@@ -799,7 +802,10 @@ Path({str(pids)!r}).write_bytes(process.stdout.readline())
     finally:
         for pid in left:
             if process_running(pid):
-                os.kill(pid, cloud.signal.SIGKILL)
+                try:
+                    os.kill(pid, cloud.signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 @pytest.mark.parametrize("path", ["local_123", "session123", "session_ok/more", "session_ok/"])
@@ -932,3 +938,22 @@ def test_real_trust_dialog_is_refused_whatever_the_prompt_says(start_claude, pro
         start_claude(prompt, *([f"> {prompt}\r\n"] if echoed else []), dialog)
     assert str(exc.value) == TRUST_ERROR
     assert time.monotonic() - start < 3
+
+
+def test_group_disappears_during_kill(monkeypatch):
+    proc = Mock(pid=123)
+    proc.poll.return_value = None
+    proc.wait.side_effect = [cloud.subprocess.TimeoutExpired("cli", 3), 0]
+    monkeypatch.setattr(cloud.os, "killpg", Mock(side_effect=[None, ProcessLookupError(), ProcessLookupError()]))
+    cloud.stop_group(proc)
+    assert proc.wait.call_count == 2
+
+
+@pytest.mark.parametrize("action", ["start", "resume"])
+def test_static_warning_bypasses_blocklist(cfg, run, action):
+    exclude.set_blocklist(exclude.Blocklist.build(["connector"]))
+    run.side_effect = ["codex-cli 0.180.0", '{"thread_id":"thread_1"}']
+    args = {"session_id": "thread_1"} if action == "resume" else {}
+    result = cloud.Service(cfg).call(f"codex_cloud_{action}", prompt="task", **args)
+    assert result["session_id"] == "thread_1"
+    assert "connector" in result["warning"]

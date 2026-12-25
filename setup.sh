@@ -21,6 +21,10 @@ fi
 
 command=setup
 case "${1:-}" in
+  --uninstall)
+    command=uninstall
+    shift
+    ;;
   doctor | uninstall)
     command=$1
     shift

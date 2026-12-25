@@ -1,7 +1,7 @@
 [project]
 name = "claude-grokbot-bridge"
 version = "0.1.0"
-description = "Let Grok Bot read and steer your Claude Code and Codex sessions, and let Claude send messages to Grok Bot, on your own server."
+description = "Let Grok Bot read and steer your Claude Code and Codex sessions, and let both clients send messages to Grok Bot, on your own server."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

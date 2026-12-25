@@ -38,7 +38,7 @@ DEFAULTS = {
     "direction": "both", "folders": [], "send": False, "events": False,
     "sessions_address": "", "replies_address": "", "accounts": ["claude"], "bots": {},
     "sessions_port": 0, "messages_port": 0, "claude_dirs": [], "codex_dirs": [],
-    "service": True, "made": [], "claude_connected": [],
+    "service": True, "made": [], "claude_connected": [], "codex_connected": [], "codex_config": "",
 }
 LOCAL_TEMPLATE = """\
 # Your own extra settings. ./setup.sh never changes this file, except to remove it on uninstall.
@@ -236,7 +236,7 @@ def questions(choices: dict) -> str:
     print("Press Enter to accept the answer in [brackets].\n")
     while True:
         answer = ask("Which way should messages go? both, sessions (Grok Bot reads your sessions), "
-                     "or messages (Claude writes to Grok Bot)", choices["direction"])
+                     "or messages (Claude Code or Codex writes to Grok Bot)", choices["direction"])
         if answer in ("both", "sessions", "messages"):
             choices["direction"] = answer
             break
@@ -374,9 +374,29 @@ def unit_text(service: str, folder: Path) -> str:
 
 
 def headers_script(key: Path) -> str:
-    return ("#!/bin/sh\n# Gives Claude Code the sign-in header without putting the key in its settings.\n"
-            f"key=$(cat {shlex.quote(str(key))}) || exit 1\n"
-            "printf '{\"Authorization\":\"Bearer %s\"}\\n' \"$key\"\n")
+    return f"""#!{sys.executable} -I
+import json
+import os
+import stat
+
+try:
+    fd = os.open({str(key)!r}, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_uid != os.geteuid() or info.st_size > 4096):
+            raise SystemExit(1)
+        token = stream.read(4097).decode("ascii")
+except (OSError, UnicodeError):
+    raise SystemExit(1)
+if token.endswith("\\r\\n"):
+    token = token[:-2]
+else:
+    token = token.removesuffix("\\n")
+if not token or not token.isprintable() or " " in token:
+    raise SystemExit(1)
+print(json.dumps({{"Authorization": "Bearer " + token}}))
+"""
 
 
 def claude_server(folder: Path, choices: dict, account: str) -> str:
@@ -462,7 +482,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("-y", "--yes", action="store_true", help="ask nothing; use the flags, earlier answers and safe defaults")
     ap.add_argument("--dry-run", action="store_true", help="show what would change and change nothing")
     ap.add_argument("--direction", choices=("both", "sessions", "messages"),
-                    help="sessions: Grok Bot reads your sessions. messages: Claude writes to Grok Bot")
+                    help="sessions: Grok Bot reads your sessions. messages: Claude Code or Codex writes to Grok Bot")
     ap.add_argument("--folder", action="append", metavar="PATH",
                     help="a project folder Grok Bot may see (repeat for more; replaces the earlier list)")
     ap.add_argument("--no-folders", action="store_true", help="show no folders")
@@ -481,7 +501,7 @@ def parser() -> argparse.ArgumentParser:
                     help="accounts that may use that bot (default: all)")
     ap.add_argument("--remove-bot", metavar="NAME", help="forget a bot")
     ap.add_argument("--account", action="append", metavar="NAME",
-                    help="Claude accounts, each with its own key and history (default: claude)")
+                    help="messages accounts, each with its own key and history (default: claude)")
     ap.add_argument("--events", dest="events", action="store_true", default=None,
                     help="accept 'finished' and 'waiting' events from Claude and Codex hooks")
     ap.add_argument("--no-events", dest="events", action="store_false", help="turn events off")
@@ -489,6 +509,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--codex-dir", action="append", metavar="PATH", help="Codex transcript folder")
     ap.add_argument("--sessions-port", type=int, metavar="N")
     ap.add_argument("--messages-port", type=int, metavar="N")
+    ap.add_argument("--connect-codex", action="store_true", help="add the messages server to Codex on this login")
     ap.add_argument("--connect-claude", action="store_true", help="add the messages server to Claude Code on this login")
     ap.add_argument("--rotate-keys", action="store_true", help="replace every key and signing secret this setup made (one from Grok Bot is kept)")
     ap.add_argument("--show-keys", action="store_true", help="print the keys at the end (careful: they stay on screen)")
@@ -716,6 +737,100 @@ def keep_running(changes: Changes) -> str:
             f"  sudo loginctl enable-linger {getpass.getuser()}")
 
 
+def codex_path() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().absolute() / "config.toml"
+
+
+def codex_server(folder, choices, account):
+    entry = json.loads(claude_server(folder, choices, account))
+    return {"url": entry["url"], "http_headers_helper": entry["headersHelper"]}
+
+
+def codex_section(name, entry):
+    return f"[mcp_servers.{name}]\n" + "".join(
+        f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in entry.items()
+    )
+
+
+def parse_codex_config(text):
+    try:
+        import tomllib
+    except ImportError:
+        raise SetupError("Connecting Codex requires Python 3.11 or newer") from None
+    try:
+        data = tomllib.loads(text)
+        if not isinstance(data.get("mcp_servers", {}), dict):
+            raise ValueError
+        return data
+    except ValueError:
+        raise SetupError("Check the TOML and MCP server tables in Codex config.toml") from None
+
+
+def read_codex(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise SetupError("Codex config.toml must be a regular file, not a link")
+    try:
+        return path.read_bytes().decode() if path.exists() else ""
+    except (OSError, UnicodeError):
+        raise SetupError("Cannot read Codex config.toml") from None
+
+
+def edit_codex(text, name, entry):
+    """Edit a standalone table only. Validate the entire resulting document before writing."""
+    expected = parse_codex_config(text)
+    servers = expected.setdefault("mcp_servers", {})
+    section = codex_section(name, entry) if entry else ""
+    if name in servers:
+        # A bracket inside a multiline string or array has an incomplete TOML prefix.
+        start = None
+        end = len(text)
+        for match in re.finditer(r"(?m)^[ \t]*\[.*", text):
+            try:
+                parse_codex_config(text[:match.start()])
+            except SetupError:
+                continue
+            if start is not None:
+                end = match.start()
+                break
+            if parse_codex_config(match.group()) == {"mcp_servers": {name: {}}}:
+                start = match.start()
+        if start is None:
+            raise SetupError(f"Use a standalone [mcp_servers.{name}] table in Codex config.toml")
+        if servers[name] == entry:
+            return text
+        # Leave comments and blank lines preceding the next table intact.
+        tail = re.search(r"(?m)(?:^[ \t]*(?:#.*)?\r?\n)*\Z", text[start:end]).group()
+        text = text[:start] + section + tail + text[end:]
+        del servers[name]
+    elif entry:
+        text += ("\n" if text and not text.endswith("\n") else "") + section
+    if entry:
+        servers[name] = entry
+    actual = parse_codex_config(text)
+    actual.setdefault("mcp_servers", {})
+    if actual != expected:
+        raise SetupError("Cannot safely edit nested Codex MCP settings")
+    return text
+
+
+def connect_codex(changes, folder, choices):
+    path = Path(choices["codex_config"]) if choices["codex_config"] else codex_path()
+    text = read_codex(path)
+    wanted = {mcp_name(choices, a): codex_server(folder, choices, a) for a in choices["accounts"]}
+    if "messages" not in active_services(choices):
+        wanted.clear()
+    for name in choices["codex_connected"]:
+        if name not in wanted:
+            text = edit_codex(text, name, None)
+    for name, entry in wanted.items():
+        text = edit_codex(text, name, entry)
+    if text or path.exists():
+        changes.write(path, text)
+    choices["codex_connected"] = list(wanted)
+    choices["codex_config"] = str(path) if wanted else ""
+    changes.write(folder / "setup.json", json.dumps(choices, indent=2) + "\n")
+
+
 def connect_claude(changes: Changes, folder: Path, choices: dict) -> None:
     program = shutil.which("claude")
     if not program:
@@ -772,7 +887,7 @@ def summary(folder: Path, choices: dict, show_keys: bool) -> None:
         if choices["events"]:
             print("  Events: add the hook from deploy/hooks to Claude Code or Codex (see docs/settings.md)")
     if "messages" in services:
-        print("\nClaude -> Grok Bot")
+        print("\nClaude Code and Codex -> Grok Bot")
         address = choices["replies_address"]
         print(f"  Bots: {', '.join(choices['bots']) or 'none yet. Run ./setup.sh --bot my-bot --webhook-url https://...'}")
         print(f"  Tunnel to: http://127.0.0.1:{choices['messages_port']} (path /api/reply/)")
@@ -788,6 +903,11 @@ def summary(folder: Path, choices: dict, show_keys: bool) -> None:
             else:
                 print(f"  Connect Claude Code ({account}):\n    claude mcp add-json --scope user {name} "
                       f"{shlex.quote(claude_server(folder, choices, account))}")
+            if name in choices["codex_connected"]:
+                print(f"  Codex is configured as '{name}'. Start a new Codex session to use it")
+            else:
+                print(f"  Connect Codex ({account}) with --connect-codex or add to {tilde(codex_path())}:")
+                print(codex_section(name, codex_server(folder, choices, account)))
     if not show_keys:
         print("\nKeys are not printed here. To copy one, show its file in your own terminal: cat FILE"
               "\nPaste it only into the field that asks for it, never into a chat.")
@@ -848,6 +968,8 @@ def setup(args) -> int:
         hint = keep_running(changes)
     if args.connect_claude and "messages" in active_services(choices):
         connect_claude(changes, folder, choices)
+    if choices["codex_connected"] or (args.connect_codex and "messages" in active_services(choices)):
+        connect_codex(changes, folder, choices)
     if args.dry_run:
         if args.rotate_keys:
             rotation_note(choices, secrets, True)
@@ -895,6 +1017,8 @@ def _uninstall(args) -> int:
             print("Nothing was removed.")
             return 0
     changes = Changes(args.dry_run)
+    if choices["codex_connected"]:
+        connect_codex(changes, folder, {**choices, "direction": "sessions"})
     prepare_systemd_env()
     units = [u for u in UNITS.values() if (systemd_dir() / u).exists()]
     for unit in units:
