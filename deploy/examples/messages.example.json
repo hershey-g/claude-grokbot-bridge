@@ -1,0 +1,20 @@
+{
+  "accounts": {
+    "claude": {"token": "REPLACE_WITH_ITS_OWN_RANDOM_KEY"},
+    "work-laptop": {"token": "REPLACE_WITH_ANOTHER_RANDOM_KEY"}
+  },
+  "targets": {
+    "my-bot": {
+      "description": "My assistant",
+      "allowed_accounts": ["claude"],
+      "webhook_url": "https://hooks.example.com/my-bot",
+      "webhook_secret": "REPLACE_WITH_THE_SIGNING_SECRET"
+    },
+    "team-bot": {
+      "description": "Team assistant",
+      "allowed_accounts": ["work-laptop"],
+      "webhook_url": "https://hooks.example.com/team-bot",
+      "webhook_secret": "REPLACE_WITH_THE_SIGNING_SECRET"
+    }
+  }
+}

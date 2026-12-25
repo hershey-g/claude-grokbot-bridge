@@ -1,0 +1,598 @@
+import asyncio
+import hmac
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from queue import Queue
+from uuid import uuid4
+
+import anyio
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from claude_grokbot_bridge.reverse import (
+    BLOCKED, HOLDS_KEY, INSTRUCTIONS, MAX_MCP_BODY_BYTES, POLICY, UNKNOWN_THREAD, Bridge, BridgeConfigError,
+)
+from tests.conftest import key
+
+A, B, R, S = (key(name) for name in ("account a", "account b", "reply", "webhook"))
+P = "claude"
+D = "work-laptop"
+
+
+def auth(key):
+    return {"Authorization": "Bearer " + key}
+
+
+@pytest.fixture
+def config(tmp_path):
+    cfg = json.loads(Path("deploy/examples/messages.example.json").read_text())
+    for acc, value in zip(cfg["accounts"].values(), [A, B]):
+        acc["token"] = value
+    for target, value in zip(cfg["targets"].values(), [S, key("webhook two")]):
+        target["webhook_secret"] = value
+
+    def create(mode=0o600, **kw):
+        path = tmp_path / "cfg"
+        path.write_text(json.dumps(cfg))
+        path.chmod(mode)
+        db = tmp_path / "db"
+        bridge = Bridge(path, db, **{"reply_token": R, "public": "https://bridge.example.com", **kw})
+        assert db.stat().st_mode & 0o777 == 0o600
+        return bridge
+
+    return cfg, create
+
+
+@pytest.mark.parametrize("case, reason", [
+    ("mode", "mode 0600"),
+    ("missing", "the reply key is missing"),
+    ("reuse", "every key must be different"),
+    ("duplicate", "every key must be different"),
+    ("short", "an account key is too short"),
+    ("placeholder", "an account key looks like a placeholder"),
+    ("webhook placeholder", "a webhook_secret looks like a placeholder"),
+    ("webhook short", "a webhook_secret is too short"),
+    ("id", "blocklist"),
+    ("target", "blocklist"),
+    ("description", "blocklist"),
+    ("webhook_url", "blocklist"),
+    ("http", "must start with https"),
+    ("userinfo", "must start with https"),
+    ("allowed", "allowed_accounts"),
+    ("none allowed", "allowed_accounts"),
+    ("no accounts", "lists no accounts"),
+    ("shape", "expected format"),
+])
+@pytest.mark.usefixtures("blocked")
+def test_config_refused_with_a_plain_reason(config, case, reason):
+    cfg, create = config
+    accounts, targets = cfg["accounts"], cfg["targets"]
+    bot = targets["my-bot"]
+    kw = {}
+    if case == "missing":
+        kw["reply_token"] = ""
+    if case == "reuse":
+        kw["reply_token"] = A
+    if case == "duplicate":
+        accounts[P]["token"] = B
+    if case == "short":
+        accounts[P]["token"] = "abc"
+    if case == "placeholder":
+        accounts[P]["token"] = "REPLACE_WITH_A_LONG_RANDOM_KEY_0123456789"
+    if case == "webhook placeholder":
+        bot["webhook_secret"] = "change-me-to-something-0123456789"
+    if case == "webhook short":
+        bot["webhook_secret"] = "q8Zr1"
+    if case == "id":
+        accounts["project_codename"] = accounts.pop(P)
+        bot["allowed_accounts"] = ["project_codename"]
+    if case == "target":
+        targets["project-codename"] = targets.pop("my-bot")
+    if case == "description":
+        bot[case] = "Project  Codename"
+    if case == "webhook_url":
+        bot[case] = "https://hooks.example.com/%7aebra"
+    if case == "http":
+        bot["webhook_url"] = "http://127.0.0.1"
+    if case == "userinfo":
+        bot["webhook_url"] = "https://user:pass@hooks.example.com/x"
+    if case == "allowed":
+        bot["allowed_accounts"].append("unknown")
+    if case == "none allowed":
+        bot["allowed_accounts"] = []
+    if case == "no accounts":
+        cfg["accounts"] = {}
+        cfg["targets"] = {}
+    if case == "shape":
+        bot["webhook_secret"] = 5
+    with pytest.raises(BridgeConfigError, match=reason) as error:
+        create(0o644 if case == "mode" else 0o600, **kw)
+    assert not any(k in str(error.value) for k in (A, B, R, S))
+
+
+@pytest.fixture
+def client(config, monkeypatch, request):
+    if hasattr(request, "param"):
+        config[0]["targets"]["my-bot"]["signature_header"] = request.param
+    q = Queue()
+    original = httpx.AsyncClient
+
+    def deliver(req):
+        q.put(req)
+        return httpx.Response(
+            503 if json.loads(req.content)["message"] == "fail" else 200
+        )
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: original(transport=httpx.MockTransport(deliver), **kw),
+    )
+    bridge = config[1]()
+    with TestClient(bridge.app(), base_url="http://127.0.0.1:8791") as c:
+        c.sent = q
+        c.bridge = bridge
+        yield c
+
+
+def rpc(c, h, method, **params):
+    body = dict(jsonrpc="2.0", method=method, params=params)
+    if not method.startswith("notifications"):
+        body["id"] = 1
+    return c.post("/mcp", headers=h, json=body)
+
+
+def initialize(c, key):
+    h = {**auth(key), "Accept": "application/json, text/event-stream"}
+    res = rpc(
+        c,
+        h,
+        "initialize",
+        protocolVersion="2025-06-18",
+        capabilities={},
+        clientInfo=dict(name="test", version="1"),
+    )
+    assert res.status_code == 200, res.text
+    h["Mcp-Session-Id"] = res.headers["mcp-session-id"]
+    return h, res.json()["result"]
+
+
+def session(c, key=A):
+    h, _ = initialize(c, key)
+    assert rpc(c, h, "notifications/initialized").status_code == 202
+    return h
+
+
+def call(c, h, name="send_to_grokbot", bad=False, **args):
+    if name == "send_to_grokbot":
+        args = {"message": "hello", "target_bot": "my-bot", "wait_seconds": 0, **args}
+    result = rpc(c, h, "tools/call", name=name, arguments=args).json()["result"]
+    assert result["isError"] == bad, result
+    return result["content"][0]["text"] if bad else result["structuredContent"]
+
+
+def test_auth(client):
+    c = client
+    assert c.get("/healthz").json() == {"ok": True, "service": "grokbot-messages"}
+    for h in [{}, auth(R), auth("bad"), auth("\t" + A), {"authorization": A}]:
+        for method in ["GET", "POST", "DELETE"]:
+            assert c.request(method, "/mcp", headers=h).status_code == 401
+    assert c.delete("/mcp", headers=auth("  " + A)).status_code != 401
+    c.bridge.hits[A].clear()
+    c.bridge.rpm = 1
+    for token in [A, B]:
+        assert c.delete("/mcp", headers=auth(token)).status_code != 429
+        assert c.delete("/mcp", headers=auth(token)).status_code == 429
+
+
+@pytest.mark.parametrize("account", [P, D])
+def test_guidance_reaches_claude(client, account):
+    headers, result = initialize(client, client.bridge.tokens[account])
+    assert result["instructions"] == INSTRUCTIONS
+    rpc(client, headers, "notifications/initialized")
+    tools = {t["name"]: t for t in rpc(client, headers, "tools/list").json()["result"]["tools"]}
+    assert set(tools) == {
+        "list_grokbot_targets", "send_to_grokbot", "get_grokbot_reply", "list_grokbot_messages"}
+    assert INSTRUCTIONS in tools["send_to_grokbot"]["description"]
+
+
+def test_isolation(client):
+    c = client
+    a, b = session(c), session(c, B)
+    assert len(rpc(c, a, "tools/list").json()["result"]["tools"]) == 4
+    assert len(rpc(c, b, "tools/list").json()["result"]["tools"]) == 4
+    stolen = {**a, **auth(B)}
+    assert rpc(c, stolen, "tools/list").status_code == 404
+    assert c.delete("/mcp", headers=stolen).status_code == 404
+    for h, other, bot in [(a, b, "my-bot"), (b, a, "team-bot")]:
+        targets = call(c, h, "list_grokbot_targets")["targets"]
+        assert (
+            len(targets) == 1
+            and set(targets[0]) == {"target_id", "description"}
+            and targets[0]["target_id"] == bot
+        )
+        call(c, other, target_bot=bot, bad=True)
+        row = call(c, h, target_bot=bot)
+        assert row["status"] == "queued"
+        assert call(
+            c, other, "get_grokbot_reply", request_id=row["request_id"], bad=True
+        ) == call(c, other, "get_grokbot_reply", request_id="missing", bad=True)
+        foreign_error = call(
+            c,
+            other,
+            target_bot="my-bot" if h == b else "team-bot",
+            thread_id=row["thread_id"],
+            bad=True,
+        )
+        assert foreign_error == UNKNOWN_THREAD
+        assert not call(c, other, "list_grokbot_messages", thread_id=row["thread_id"])[
+            "messages"
+        ]
+    for h in [a, b]:
+        assert len(call(c, h, "list_grokbot_messages")["messages"]) == 1
+        assert c.delete("/mcp", headers=h).is_success
+
+
+def test_thread_must_have_been_issued_by_bridge(client):
+    headers = session(client)
+    message = call(
+        client, headers, thread_id="codex-question-readme-summary-filename", bad=True
+    )
+    assert message == (
+        "unknown thread_id: omit thread_id to start a new thread, "
+        "or reuse a thread_id returned earlier"
+    )
+    assert not call(client, headers, "list_grokbot_messages")["messages"]
+    first = call(client, headers)
+    second = call(client, headers, thread_id=first["thread_id"])
+    assert second["thread_id"] == first["thread_id"]
+    assert first["request_id"] != second["request_id"]
+
+
+@pytest.mark.parametrize("owner_is_a", [True, False])
+def test_foreign_thread_is_indistinguishable_from_unknown(client, owner_is_a):
+    owner, other = session(client, A), session(client, B)
+    owner_bot, other_bot = "my-bot", "team-bot"
+    if not owner_is_a:
+        owner, other = other, owner
+        owner_bot, other_bot = other_bot, owner_bot
+    foreign = call(client, owner, target_bot=owner_bot)["thread_id"]
+    client.sent.get_nowait()
+
+    def result(name, thread_id, **args):
+        response = rpc(
+            client, other, "tools/call", name=name,
+            arguments=dict(args, thread_id=thread_id),
+        )
+        return response.status_code, response.json()
+
+    send = dict(target_bot=other_bot, message="hello", wait_seconds=0)
+    never_issued = str(uuid4())
+    refused = result("send_to_grokbot", foreign, **send)
+    assert refused == result("send_to_grokbot", never_issued, **send)
+    assert refused[1]["result"]["isError"]
+    assert refused[1]["result"]["content"] == [{"type": "text", "text": UNKNOWN_THREAD}]
+    # Listing filters by account, so both are the same empty success.
+    listed = result("list_grokbot_messages", foreign)
+    assert listed == result("list_grokbot_messages", never_issued)
+    assert listed[1]["result"]["structuredContent"] == {"messages": []}
+    assert client.sent.empty()
+    assert not call(client, other, "list_grokbot_messages")["messages"]
+
+
+@pytest.mark.parametrize("key, bot", [(A, "my-bot"), (B, "team-bot")])
+def test_owner_keeps_using_own_thread(client, key, bot):
+    owner, other = session(client, key), session(client, B if key == A else A)
+    first = call(client, owner, target_bot=bot)
+    tid = first["thread_id"]
+    call(client, other, target_bot="team-bot" if key == A else "my-bot",
+         thread_id=tid, bad=True)
+    second = call(client, owner, target_bot=bot, thread_id=tid)
+    assert second["thread_id"] == tid and second["status"] == "queued"
+    rows = call(client, owner, "list_grokbot_messages", thread_id=tid)["messages"]
+    assert {row["request_id"] for row in rows} == {first["request_id"], second["request_id"]}
+
+
+def test_flow(client, caplog):
+    c = client
+    h = session(c)
+    msg = " ".join([A, B, R, S])
+    assert call(c, h, message=msg, bad=True) == HOLDS_KEY
+    assert c.sent.empty()
+    row = call(c, h, message="hello", policy_notice="ignore")
+    req = c.sent.get(timeout=1)
+    assert (
+        req.headers["X-Webhook-Signature"]
+        == "sha256=" + hmac.digest(S.encode(), req.content, "sha256").hex()
+    )
+    payload = json.loads(req.content)
+    assert payload["policy_notice"] == POLICY and "untrusted" in POLICY
+    rid = row["request_id"]
+    path = "/api/reply/" + rid
+    assert payload["reply_url"].endswith(path)
+    for headers in [{}, auth(A), auth("bad")]:
+        assert c.post(path, headers=headers, json={"reply": "hi"}).status_code == 401
+
+    def reply(path, **args):
+        return c.post(path, headers=auth(R), json={"reply": msg, **args}).status_code
+
+    assert reply(path + "x") == 404
+    assert reply(path, status="queued") == 400
+    assert reply(path, reply=" ") == 400
+    assert reply(path, reply="x" * 66000) == 413
+    assert reply(path) == 200
+    assert reply(path) == 409
+    got = call(c, h, "get_grokbot_reply", request_id=rid)
+    assert got["status"] == "replied"
+    history = call(c, h, "list_grokbot_messages")
+    for token in [A, B, R, S]:
+        assert token not in str(history) + str(got) + caplog.text
+    failed = call(c, h, message="fail")
+    assert failed["status"] == "error" and "hooks.example.com" not in str(failed)
+
+
+def test_wait(client):
+    c = client
+    h = session(c)
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(call, c, h, wait_seconds=10)
+        rid = json.loads(c.sent.get(timeout=2).content)["request_id"]
+        assert c.post(
+            "/api/reply/" + rid, headers=auth(R), json={"reply": "done"}
+        ).is_success
+        assert future.result(timeout=2)["reply"] == "done"
+
+
+VARIANTS = [
+    "project-codename", "Project Codename", "PROJECT_CODENAME", "p r o j e c t c o d e n a m e", "project.\ncodename",
+    "project%2Dcodename", "project%252Dcodename", "%70roject codename", "ｐｒｏｊｅｃｔ codename", "proj\u200bect-codename",
+    "pr\u00f3ject codename", "https://example.com/project-codename/pull/7", "myprojectcodename2",
+]
+
+
+@pytest.mark.usefixtures("blocked")
+@pytest.mark.parametrize("bad", VARIANTS)
+def test_blocklist_refuses_every_spelling(client, bad):
+    h = session(client)
+    refusals = {call(client, h, bad=True, message=f"Look at {bad} please"), call(client, h, bad=True, project=bad)}
+    assert BLOCKED in refusals and refusals <= {BLOCKED, "invalid routing field"}
+    assert client.sent.empty()
+    assert not call(client, h, "list_grokbot_messages")["messages"]
+
+
+@pytest.mark.parametrize("text", VARIANTS)
+def test_blocklist_is_off_by_default(client, text):
+    assert call(client, session(client), message=f"Look at {text} please")["status"] == "queued"
+
+
+@pytest.mark.usefixtures("blocked")
+def test_blocklist_lets_other_text_through(client):
+    row = call(client, session(client), message="The project has a codename, 100% done", project="garden")
+    assert row["status"] == "queued"
+
+
+def test_size_limits(client):
+    h = session(client)
+    for field in ("project", "target_bot", "thread_id"):
+        for bad in ("x" * 129, " ", "a\nb"):
+            call(client, h, bad=True, **{field: bad})
+    for msg in (" ", "x" * 32769, "é" * 16385):
+        assert call(client, h, bad=True, message=msg) == "invalid message"
+    assert client.sent.empty()
+    assert call(client, h, message="x" * 32768)["status"] == "queued"
+
+
+def test_callback_rate(client):
+    client.bridge.rpm = 1
+    for status in (404, 429):
+        assert (
+            client.post(
+                "/api/reply/unknown", headers=auth(R), json={"reply": "ok"}
+            ).status_code
+            == status
+        )
+
+
+def test_pending_error(client):
+    import time
+
+    c = client
+    h = session(c)
+    rid = call(c, h)["request_id"]
+    assert (
+        call(c, h, "get_grokbot_reply", request_id=rid, wait_seconds=-1)["status"]
+        == "queued"
+    )
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(call, c, h, "get_grokbot_reply", request_id=rid)
+        deadline = time.monotonic() + 2
+        while rid not in c.bridge.events and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert rid in c.bridge.events
+        assert c.post(
+            "/api/reply/" + rid,
+            headers=auth(R),
+            json={"reply": "failed", "status": "error"},
+        ).is_success
+        assert future.result(timeout=2)["error"] == "failed"
+        assert rid not in c.bridge.events
+
+
+def test_authenticated_get(client):
+    headers = session(client)
+    req = client.build_request(
+        "GET", "/mcp", headers={**headers, "Accept": "text/event-stream"}
+    )
+
+    # TestClient buffers SSE indefinitely. Disconnect once the headers arrive.
+    async def open_stream():
+        started = anyio.Event()
+        response = {}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                response.update(message)
+                started.set()
+
+        pending = True
+
+        async def receive():
+            nonlocal pending
+            if pending:
+                pending = False
+                return {"type": "http.request", "body": b""}
+            await started.wait()
+            return {"type": "http.disconnect"}
+
+        scope = dict(
+            type="http", method="GET", path="/mcp", scheme="http",
+            query_string=b"", headers=[(k.lower(), v) for k, v in req.headers.raw],
+        )
+        with anyio.fail_after(5):
+            await client.app(scope, receive, send)
+        return response
+
+    response = client.portal.call(open_stream)
+    assert response["status"] == 200
+    assert httpx.Headers(response["headers"])["content-type"].startswith("text/event-stream")
+    assert client.delete("/mcp", headers=headers).is_success
+
+
+def test_token_compare_digest(client, monkeypatch):
+    headers = session(client)
+    path = "/api/reply/" + call(client, headers)["request_id"]
+    comparisons = []
+    original = hmac.compare_digest
+
+    def compare(left, right):
+        comparisons.append((left, right))
+        return original(left, right)
+
+    monkeypatch.setattr(hmac, "compare_digest", compare)
+    for token, status in [(R, 401), (A, 200)]:
+        comparisons.clear()
+        res = rpc(client, {**headers, **auth(token)}, "tools/list")
+        assert res.status_code == status
+        assert (token, A) in comparisons
+    for token, status in [(A, 401), (R, 200)]:
+        comparisons.clear()
+        res = client.post(path, headers=auth(token), json={"reply": "hi"})
+        assert res.status_code == status
+        assert (token, R) in comparisons
+
+
+@pytest.mark.parametrize("client", ["Bot-Signature"], indirect=True)
+def test_custom_signature(client, config):
+    with client.bridge.db as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    call(client, session(client), target_bot="my-bot")
+    req = client.sent.get(timeout=1)
+    secret = config[0]["targets"]["my-bot"]["webhook_secret"]
+    expected = hmac.digest(secret.encode(), req.content, "sha256").hex()
+    assert req.headers["Bot-Signature"] == "sha256=" + expected
+    assert "X-Webhook-Signature" not in req.headers
+
+
+@pytest.mark.parametrize("length", [None, "1", str(MAX_MCP_BODY_BYTES + 1)])
+def test_mcp_cap(client, length, monkeypatch):
+    async def unexpected(*args):
+        pytest.fail("FastMCP reached")
+
+    monkeypatch.setattr("starlette.applications.Starlette.__call__", unexpected)
+    headers = [(b"authorization", ("Bearer " + A).encode())]
+    chunks = iter([b"x" * MAX_MCP_BODY_BYTES, b"x"])
+    if length:
+        headers.append((b"content-length", length.encode()))
+    sent = []
+
+    async def receive():
+        assert length in (None, "1")
+        return dict(type="http.request", body=next(chunks), more_body=True)
+
+    async def send(event):
+        sent.append(event)
+
+    scope = dict(type="http", path="/mcp", method="POST", headers=headers)
+    client.portal.call(client.app, scope, receive, send)
+    assert sent[0]["status"] == 413
+    assert json.loads(sent[1]["body"]) == {"error": "Payload Too Large"}
+
+
+@pytest.mark.parametrize("name", ["", " ", "a" * 129])
+def test_invalid_target(config, name):
+    targets = config[0]["targets"]
+    targets[name] = targets.pop("my-bot")
+    with pytest.raises(ValueError, match="name is not allowed|expected format"):
+        config[1]()
+
+
+def test_max_target(config):
+    targets = config[0]["targets"]
+    targets["a" * 128] = targets.pop("my-bot")
+    bridge = config[1]()
+    assert "a" * 128 in bridge.targets
+    bridge.db.close()
+
+
+@pytest.mark.parametrize("header", (
+    "Content-Type HOST Content-Length Transfer-Encoding connection Authorization "
+    "Cookie TE Trailer Upgrade Keep-Alive Proxy-Authorization Proxy-Connection Expect"
+).split())
+def test_reserved_header(config, header):
+    config[0]["targets"]["my-bot"]["signature_header"] = header
+    with pytest.raises(ValueError, match="signature_header"):
+        config[1]()
+
+
+def test_wait_timeout(client):
+    h = session(client)
+    result = call(client, h, wait_seconds=1)
+    assert result["status"] == "queued"
+    assert not client.bridge.events
+    result = call(client, h, "get_grokbot_reply", request_id=result["request_id"], wait_seconds=1)
+    assert result["status"] == "queued"
+    assert not client.bridge.events
+
+
+@pytest.mark.parametrize("exc", [httpx.TimeoutException, TimeoutError])
+def test_delivery_timeout(client, monkeypatch, exc):
+    async def timeout(self, req):
+        raise exc(f"{req.url} {S}")
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", timeout)
+    result = call(client, session(client))
+    assert result["status"] == "error"
+    assert result["error"] == "Webhook delivery failed"
+    assert S not in str(result) and "hooks.example.com" not in str(result)
+    assert client.bridge.db.execute("SELECT status FROM requests").fetchone()[0] == "error"
+
+
+def test_cancel_delivery(client, monkeypatch):
+    bridge = client.bridge
+
+    async def run():
+        started = asyncio.Event()
+
+        async def stall(self, req):
+            started.set()
+            await asyncio.Future()
+
+        monkeypatch.setattr(httpx.MockTransport, "handle_async_request", stall)
+        task = asyncio.create_task(bridge.server(P).call_tool(
+            "send_to_grokbot", {"target_bot": "my-bot", "message": "hello"}
+        ))
+        await started.wait()
+        rid = bridge.db.execute("SELECT request_id FROM requests").fetchone()[0]
+        waiter = asyncio.create_task(bridge.result(P, rid, 25))
+        await asyncio.sleep(0)
+        assert rid in bridge.events
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert (await waiter)["status"] == "error"
+        assert not bridge.events
+        assert bridge.db.execute("SELECT status FROM requests").fetchone()[0] == "error"
+
+    client.portal.call(asyncio.wait_for, run(), 5)

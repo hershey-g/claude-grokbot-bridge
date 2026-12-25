@@ -1,0 +1,15 @@
+[
+  {
+    "host": "laptop",
+    "login": "you",
+    "endpoint": "https://laptop.example.com/mcp",
+    "token_file": "/home/you/.config/claude-grokbot-bridge/peers/laptop.key"
+  },
+  {
+    "host": "server-two",
+    "login": "you",
+    "endpoint": "http://127.0.0.1:8766/mcp",
+    "token_file": "/home/you/.config/claude-grokbot-bridge/peers/server-two.key",
+    "send_token_file": "/home/you/.config/claude-grokbot-bridge/peers/server-two-send.key"
+  }
+]

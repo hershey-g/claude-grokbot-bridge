@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "python3 /home/you/claude-grokbot-bridge/hooks/session-notify claude", "timeout": 10 } ] }
+    ],
+    "Notification": [
+      { "hooks": [ { "type": "command", "command": "python3 /home/you/claude-grokbot-bridge/hooks/session-notify claude", "timeout": 10 } ] }
+    ]
+  }
+}

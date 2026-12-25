@@ -1,0 +1,15 @@
+# Example. ./setup.sh writes this to ~/.config/systemd/user/ with your own paths.
+[Unit]
+Description=Claude Grok Bot bridge: sessions (Grok Bot reads Claude Code and Codex sessions)
+
+[Service]
+Environment=CLAUDE_GROKBOT_BRIDGE_CONFIG=/home/you/.config/claude-grokbot-bridge
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/you/claude-grokbot-bridge/.venv/bin/claude-grokbot-bridge sessions
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

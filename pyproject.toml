@@ -1,0 +1,35 @@
+[project]
+name = "claude-grokbot-bridge"
+version = "0.1.0"
+description = "Let Grok Bot read and steer your Claude Code and Codex sessions, and let Claude send messages to Grok Bot, on your own server."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28,<1",
+    "mcp==1.30.0",
+    "pyjwt[crypto]==2.15.1",  # optional Cloudflare Access check; already an mcp dependency
+]
+
+[project.scripts]
+claude-grokbot-bridge = "claude_grokbot_bridge.__main__:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.15,<1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

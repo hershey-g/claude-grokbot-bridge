@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- UNTESTED EXAMPLE. Replace YOU with your Mac login. For the messages direction, copy this
+     file, change the label, and change "sessions" to "messages". -->
+<dict>
+  <key>Label</key><string>com.example.claude-grokbot-sessions</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOU/claude-grokbot-bridge/.venv/bin/claude-grokbot-bridge</string>
+    <string>sessions</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>/Users/YOU/Library/Logs/claude-grokbot-sessions.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/claude-grokbot-sessions.log</string>
+</dict>
+</plist>

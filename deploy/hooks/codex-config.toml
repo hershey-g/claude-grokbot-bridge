@@ -1,0 +1,2 @@
+# Add to ~/.codex/config.toml (top level). Codex passes the event as the last argument.
+notify = ["python3", "/home/you/claude-grokbot-bridge/hooks/session-notify", "codex"]
