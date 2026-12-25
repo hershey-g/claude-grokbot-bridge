@@ -98,6 +98,9 @@ def test_codex(cfg, run, env, resume):
         env_id=env,
         session_id="thread_1" if resume else None,
     )
+    assert "-c" not in run.call_args.args[0]
+    warning = result.pop("warning")
+    assert "local Grok Bot MCP" in warning and "report back automatically" in warning
     assert result == dict(
         session_id="thread_1", url=url, message="done", status="completed"
     )
@@ -799,7 +802,10 @@ Path({str(pids)!r}).write_bytes(process.stdout.readline())
     finally:
         for pid in left:
             if process_running(pid):
-                os.kill(pid, cloud.signal.SIGKILL)
+                try:
+                    os.kill(pid, cloud.signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 @pytest.mark.parametrize("path", ["local_123", "session123", "session_ok/more", "session_ok/"])
@@ -932,3 +938,12 @@ def test_real_trust_dialog_is_refused_whatever_the_prompt_says(start_claude, pro
         start_claude(prompt, *([f"> {prompt}\r\n"] if echoed else []), dialog)
     assert str(exc.value) == TRUST_ERROR
     assert time.monotonic() - start < 3
+
+
+def test_group_disappears_during_kill(monkeypatch):
+    proc = Mock(pid=123)
+    proc.poll.return_value = None
+    proc.wait.side_effect = [cloud.subprocess.TimeoutExpired("cli", 3), 0]
+    monkeypatch.setattr(cloud.os, "killpg", Mock(side_effect=[None, ProcessLookupError(), ProcessLookupError()]))
+    cloud.stop_group(proc)
+    assert proc.wait.call_count == 2

@@ -25,7 +25,7 @@ BRIDGE_BLOCKED_PATHS=/srv/private-example
 - A word matches in any letter case, with spaces or punctuation between its letters, percent-encoded, accented or
   in full-width letters. `Project Codename`, `project_codename` and `project%2Dcodename` all match.
 - It also matches inside longer words. Pick distinctive words of three letters or more.
-- A session is hidden if its folder, title, git remote or text matches. Claude cannot send a message that matches.
+- A session is hidden if its folder, title, git remote or text matches. Neither client can send a message that matches.
 - **When unsure it refuses.** With the list on, every allowed folder must be a git project with an
   ordinary remote address, because that is how its identity is checked.
 - It catches names, not meaning, and does not check a bot's replies.
@@ -41,7 +41,25 @@ Then add the hook. Merge [deploy/hooks/claude-settings.json](../deploy/hooks/cla
 `~/.codex/config.toml`, with your own path. Your bot can then call `recent_events`. The last 500 events are kept
 in memory. A hook never stops Claude or Codex: if it cannot send, it gives up quietly.
 
-## More than one Claude account
+## Local messages from Claude Code and Codex
+
+The sessions server lets Grok Bot read allowed Claude Code and Codex sessions and optionally send prompts.
+For the other direction, connect either or both clients to the messages server on this login.
+
+```sh
+./setup.sh --yes --connect-claude --connect-codex
+./setup.sh doctor
+```
+
+Omit either flag to skip that client. Codex setup requires Python 3.11+ and a Codex CLI supporting
+`http_headers_helper`. Setup manages `[mcp_servers.grokbot]` in `$CODEX_HOME/config.toml`
+(default `~/.codex/config.toml`) and uses `grokbot-ACCOUNT` for additional accounts.
+Move any unrelated server using those names first. Setup remembers the file for updates and uninstall.
+Both clients use the same mode-0700 helper per account. It reads a private mode-0600 key at request
+time, so rotating keys needs no inline token. Restart clients after setup or rotation.
+Codex `--cloud` cannot use the local connector or report back automatically. Check the task directly in Codex.
+
+## More than one messages account
 
 Each account has its own key, limits and history, and cannot see the others:
 
@@ -61,7 +79,7 @@ Each account has its own key, limits and history, and cannot see the others:
 
 `read_transcript` and `send_message` are older names that still work.
 
-Claude gets `list_grokbot_targets`, `send_to_grokbot`, `get_grokbot_reply` and `list_grokbot_messages`.
+Claude Code and Codex get `list_grokbot_targets`, `send_to_grokbot`, `get_grokbot_reply` and `list_grokbot_messages`.
 A message or reply can be up to 32,768 bytes. Each key allows 60 requests a minute in this direction.
 
 ## Doing it without setup

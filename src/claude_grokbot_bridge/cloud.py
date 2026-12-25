@@ -198,7 +198,8 @@ def terminate(proc):
             os.killpg(proc.pid, signal.SIGTERM)
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
@@ -413,7 +414,12 @@ def cloud(cwd, claude, prompt, env_id=None, session_id=None):
         + ([sid] if sid else [])
         + ["--", prompt]
     )
-    return parse_codex(run(argv, cwd), sid)
+    result = parse_codex(run(argv, cwd), sid)
+    result["warning"] = (
+        "Codex --cloud sessions cannot use the local Grok Bot MCP connector override "
+        "or report back automatically. Check the session directly in Codex."
+    )
+    return result
 
 
 class Remote:
