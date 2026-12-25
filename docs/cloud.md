@@ -27,3 +27,12 @@ echo 'SESSION_BRIDGE_ENABLE_CLOUD=1' >> ~/.config/claude-grokbot-bridge/local.en
 - Restarting the service ends the Remote Control sessions it started. Cloud tasks carry on.
 - The allowed-folder check covers the folder a task starts from. It cannot check what a cloud environment can reach.
 - For a [second machine](second-machine.md), turn this on there too and pass `worker` as `HOST/LOGIN`.
+
+## Local messages and cloud tasks
+
+Grok Bot can start Claude Code and Codex cloud sessions through the tools above.
+For messages back to Grok Bot from local Claude Code and Codex sessions, use
+`./setup.sh --yes --connect-claude --connect-codex` (see [settings](settings.md)).
+Codex rejects local MCP overrides with `--cloud`. Both start and resume omit those overrides
+and return a `warning`. The cloud session cannot report back automatically through this bridge.
+Check the task directly in Codex.

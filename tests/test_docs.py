@@ -41,3 +41,14 @@ def test_docs_say_what_rotating_keys_replaces():
     for name in ("README.md", "SECURITY.md"):
         text = (ROOT / name).read_text()
         assert "--rotate-keys" in text and "--webhook-secret-file FILE" in text, name
+
+
+@pytest.mark.parametrize("name", ["README.md", "docs/settings.md", "docs/cloud.md"])
+def test_clients_and_cloud_limit(name):
+    text = (ROOT / name).read_text()
+    assert "Claude Code and Codex" in text
+    assert "--connect-claude" in text and "--connect-codex" in text
+    assert "--cloud" in text and "report back automatically" in text
+    if name == "README.md":
+        assert "--connect-codex" in text.split("```text")[1].split("```")[0]
+        assert "messages server <-- Claude Code and Codex" in text

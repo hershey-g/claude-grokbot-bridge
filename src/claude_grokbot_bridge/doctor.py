@@ -23,6 +23,7 @@ from .config import (
     MESSAGES_FILE, SESSIONS_FILE, ConfigError, config_dir, folder_problem, install_blocklist, secret_value, settings,
 )
 from .setup import (
+    codex_server, mcp_name, parse_codex_config, read_codex,
     ROOT, UNITS, SetupError, from_grokbot, has_user_systemd, lingering, load_choices, new_secret_steps, tilde,
 )
 
@@ -245,7 +246,21 @@ class Doctor:
             self.note("no public address is saved, so Grok Bot cannot connect from outside yet (docs/https.md)")
 
     def messages(self, choices: dict, send_test: str | None) -> None:
-        print("\nClaude -> Grok Bot")
+        print("\nClaude Code and Codex -> Grok Bot")
+        self.note("Claude Code: " + (", ".join(choices["claude_connected"]) or "optional, use --connect-claude"))
+        if choices["codex_connected"]:
+            servers = parse_codex_config(read_codex(Path(choices["codex_config"]))).get("mcp_servers", {})
+            folder = config_dir().absolute()
+            for account in choices["accounts"]:
+                name = mcp_name(choices, account)
+                helper = folder / f"claude-headers-{account}"
+                if (servers.get(name) == codex_server(folder, choices, account)
+                        and not helper.is_symlink() and helper.is_file() and helper.stat().st_mode & 0o777 == 0o700):
+                    self.ok(f"Codex MCP server '{name}' is configured")
+                else:
+                    self.bad(f"Codex MCP server '{name}' needs repair", "./setup.sh --yes --connect-codex")
+        else:
+            self.note("Codex: optional, use --connect-codex")
         env = settings(MESSAGES_FILE)
         port = int(env.get("GROKBOT_BRIDGE_PORT") or 8791)
         if not self.service("messages", port, choices):
