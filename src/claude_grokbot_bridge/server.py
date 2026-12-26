@@ -260,6 +260,15 @@ class BearerAuth:
         self.cf_access = cf_access
         self.provider = provider
 
+    @staticmethod
+    def _challenge(provider: oauth.OAuth | None, invalid_token: bool = False) -> bytes:
+        challenge = b"Bearer"
+        if provider:
+            challenge += f' resource_metadata="{provider.cfg.base}{oauth.RESOURCE}"'.encode()
+            if invalid_token:
+                challenge += b', error="invalid_token"'
+        return challenge
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         kind = scope["type"]
         if kind == "lifespan":
@@ -282,25 +291,22 @@ class BearerAuth:
         if self.limiter.blocked(key):
             await _respond(send, 429, b'{"error":"too many requests"}', [(b"retry-after", b"60")])
             return
+        path = scope.get("path")
+        provider = self.provider if path == "/mcp" else None
         if self.cf_access is not None:
             jwt_ = _header(scope, CF_JWT_HEADER).decode("latin-1")
             if await run_in_threadpool(self.cf_access.verify, jwt_) is None:
                 self.limiter.fail(key)
-                await _respond(send, 401, b'{"error":"unauthorized"}')
+                extra = [(b"www-authenticate", self._challenge(provider))] if provider else None
+                await _respond(send, 401, b'{"error":"unauthorized"}', extra)
                 return
-        path = scope.get("path")
         if self.provider and path in oauth.PATHS:
             response = await self.provider.handle(Request(scope, receive))
             await response(scope, receive, send)
             return
         header = _header(scope, b"authorization")
-        provider = self.provider if path == "/mcp" else None
         if not hmac.compare_digest(header, self._expected) and not (provider and provider.valid(header)):
-            challenge = b"Bearer"
-            if provider:
-                challenge += f' resource_metadata="{provider.cfg.base}{oauth.RESOURCE}"'.encode()
-                if header:
-                    challenge += b', error="invalid_token"'
+            challenge = self._challenge(provider, invalid_token=bool(header))
             self.limiter.fail(key)
             await _respond(send, 401, b'{"error":"unauthorized"}', [(b"www-authenticate", challenge)])
             return

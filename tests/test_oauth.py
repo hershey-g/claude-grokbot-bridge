@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import re
 import time
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import jwt
@@ -82,6 +83,24 @@ def mcp(c, token, body=INIT):
     return c.post(
         "/mcp", headers={**HDRS, "authorization": "Bearer " + token}, json=body
     )
+
+
+@pytest.mark.parametrize("claims", [None, {"sub": "owner"}])
+def test_cf_access_oauth_challenge(cfg, monkeypatch, claims):
+    cfg.cf_access_team = "example"
+    cfg.cf_access_aud = "audience"
+    verify = Mock(return_value=claims)
+    monkeypatch.setattr(server.CfAccess, "verify", verify)
+    headers = {"cf-access-jwt-assertion": "assertion"}
+    if claims is None:
+        # Even a valid bearer token must not bypass Cloudflare Access.
+        headers["authorization"] = "Bearer " + TOKEN
+    with TestClient(server.build_app(cfg)[0]) as client:
+        response = client.get("/mcp", headers=headers)
+    verify.assert_called_once_with("assertion")
+    assert response.status_code == 401
+    expected = f'Bearer resource_metadata="{BASE}{o.RESOURCE}"'
+    assert response.headers["www-authenticate"] == expected
 
 
 def test_discovery(c):
