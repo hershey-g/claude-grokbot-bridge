@@ -2,7 +2,7 @@
 
 Tools: list_sessions, read_session, recent_events, and (only when explicitly
 enabled with a separate send token) send_to_session. Cloud and Remote Control require additional opt-in.
-Every request must carry ``Authorization: Bearer $SESSION_BRIDGE_TOKEN`` (and,
+MCP accepts the static bearer or an optional OAuth access token (and,
 when configured, a valid Cloudflare Access JWT). TCP binds to 127.0.0.1 only.
 """
 
@@ -35,7 +35,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import sessions as S
-from . import mac_terminal, tmux
+from . import mac_terminal, tmux, oauth
 from .cloud import SAFE_ERRORS, TOOLS as CLOUD_TOOLS, Service, safe_result
 from .config import SESSIONS_FILE, Config, ConfigError, settings, valid_label
 from .exclude import cwd_allowed, is_excluded, path_excluded, session_excluded
@@ -248,7 +248,8 @@ class BearerAuth:
     """
 
     def __init__(self, app: ASGIApp, token: str, hmac_paths: frozenset[str] = frozenset(),
-                 limiter: Limiter | None = None, cf_access: CfAccess | None = None):
+                 limiter: Limiter | None = None, cf_access: CfAccess | None = None,
+                 provider: oauth.OAuth | None = None):
         if not token:
             raise ValueError("token required")
         self.app = app
@@ -257,6 +258,7 @@ class BearerAuth:
         self._hmac_paths = hmac_paths
         self.limiter = limiter or Limiter()
         self.cf_access = cf_access
+        self.provider = provider
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         kind = scope["type"]
@@ -286,9 +288,21 @@ class BearerAuth:
                 self.limiter.fail(key)
                 await _respond(send, 401, b'{"error":"unauthorized"}')
                 return
-        if not hmac.compare_digest(_header(scope, b"authorization"), self._expected):
+        path = scope.get("path")
+        if self.provider and path in oauth.PATHS:
+            response = await self.provider.handle(Request(scope, receive))
+            await response(scope, receive, send)
+            return
+        header = _header(scope, b"authorization")
+        provider = self.provider if path == "/mcp" else None
+        if not hmac.compare_digest(header, self._expected) and not (provider and provider.valid(header)):
+            challenge = b"Bearer"
+            if provider:
+                challenge += f' resource_metadata="{provider.cfg.base}{oauth.RESOURCE}"'.encode()
+                if header:
+                    challenge += b', error="invalid_token"'
             self.limiter.fail(key)
-            await _respond(send, 401, b'{"error":"unauthorized"}', [(b"www-authenticate", b"Bearer")])
+            await _respond(send, 401, b'{"error":"unauthorized"}', [(b"www-authenticate", challenge)])
             return
         await self.app(scope, receive, send)
 
@@ -797,7 +811,7 @@ def build_app(cfg: Config):
     http_app = mcp.streamable_http_app()
     http_app.router.redirect_slashes = False
     app = _MCPDiagnostics(http_app, mcp.settings.streamable_http_path)
-    return BearerAuth(app, cfg.token, paths, limiter, cf), mcp
+    return BearerAuth(app, cfg.token, paths, limiter, cf, oauth.OAuth(cfg.oauth) if cfg.oauth else None), mcp
 
 
 def describe(cfg: Config, label: str = "") -> str:
