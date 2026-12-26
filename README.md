@@ -190,8 +190,11 @@ the client credentials in ChatGPT. PKCE applies to both client types.
 Run one bridge process per issuer. Use a dedicated persistent local
 `SESSION_MCP_OAUTH_STATE_DIR` (default `~/.session-mcp-oauth`, mode 0700,
 owned by the service user). Its 0600 state file holds up to 100 dynamic
-registrations and refresh families, with SHA-256 hashes for client secrets
-and refresh tokens. Restarting clears pending approvals and authorization
+registrations and 100 refresh families, with SHA-256 hashes for client secrets
+and refresh tokens. Registration removes unapproved entries after 24 hours
+or evicts the oldest unapproved entry when full. New refresh families displace
+the oldest family at capacity. Replay detection covers the last 100 rotated
+tokens per family. Restarting clears pending approvals and authorization
 codes. To reset all grants and registrations, stop the service, remove the
 dedicated state file, rotate the signing key and restart.
 

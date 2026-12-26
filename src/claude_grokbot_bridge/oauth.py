@@ -39,6 +39,9 @@ DEFAULTS = {
     "https://chatgpt.com/api/aip/p/oauth/callback",
 }
 MAX_CLIENTS = 100
+REGISTRATION_TTL = 86400
+MAX_FAMILIES = 100
+MAX_USED = 100
 CACHE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 Record = dict[str, Any]
 
@@ -85,6 +88,9 @@ class Settings:
         self.base = env.get("SESSION_MCP_OAUTH_PUBLIC_BASE_URL", "").rstrip("/")
         self.key = env.get("SESSION_MCP_OAUTH_SIGNING_KEY", "")
         self.owner = env.get("SESSION_MCP_OAUTH_APPROVAL_SECRET", "")
+        for name, value in (("SIGNING_KEY", self.key), ("APPROVAL_SECRET", self.owner)):
+            if not value.strip() or value.strip().startswith("#"):
+                raise ValueError(f"{PREFIX}{name} must be nonblank and cannot start with #")
         self.extra = urls(env.get("SESSION_MCP_OAUTH_ALLOWED_REDIRECT_URIS", ""))
         self.client = env.get("SESSION_MCP_OAUTH_STATIC_CLIENT_ID", "")
         self.secret = env.get("SESSION_MCP_OAUTH_STATIC_CLIENT_SECRET", "")
@@ -94,7 +100,6 @@ class Settings:
             not safe_url(self.base + "/")
             or urlsplit(self.base).path
             or len(self.key.strip().encode()) < 32
-            or not self.owner.strip()
             or not self.directory.is_absolute()
             or not all(map(safe_url, self.extra))
         ):
@@ -156,6 +161,26 @@ class OAuth:
             raise ValueError("OAuth requires a private 0700 state directory")
         self.path = directory / "state.json"
         with self.transaction():
+            # A refresh family proves approval for legacy registrations.
+            families = self.data["families"]
+            approved = {f["client_id"] for f in families.values()}
+            changed = False
+            now = int(time.time())
+            for cid, client in self.data["clients"].items():
+                if "created_at" not in client:
+                    client["created_at"] = now
+                    if cid in approved:
+                        client["approved_at"] = now
+                    changed = True
+            while len(families) > MAX_FAMILIES:
+                del families[next(iter(families))]
+                changed = True
+            for record in families.values():
+                if len(record["used"]) > MAX_USED:
+                    record["used"] = record["used"][-MAX_USED:]
+                    changed = True
+            if changed:
+                self.save(self.data)
             if cfg.client in self.data["clients"]:
                 raise ValueError("OAuth client ID collision")
 
@@ -289,12 +314,12 @@ class OAuth:
                     if cache[key]["expires"] <= now:
                         del cache[key]
             if path == REGISTER:
-                return self.register(p)
+                return self.register(p, now)
             if path == AUTHORIZE:
                 return self.form(p, now) if method == "GET" else self.approve(p, now)
             return self.exchange(p, auth, now)
 
-    def register(self, p: Record) -> Response:
+    def register(self, p: Record, now: int) -> Response:
         redirects = p.get("redirect_uris")
         check(
             isinstance(redirects, list)
@@ -318,9 +343,20 @@ class OAuth:
             and name.isprintable(),
             "invalid_client_metadata",
         )
-        clients = self.data["clients"]
+        clients = self.data["clients"].copy()
+        # JSON preserves registration order even for same-second arrivals.
+        pending = []
+        for cid, client in self.data["clients"].items():
+            if "approved_at" in client:
+                continue
+            if client["created_at"] + REGISTRATION_TTL <= now:
+                del clients[cid]
+            else:
+                pending.append(cid)
         if len(clients) >= MAX_CLIENTS:
-            raise Invalid("temporarily_unavailable", 429)
+            if not pending:
+                raise Invalid("temporarily_unavailable", 429)
+            del clients[pending[0]]
         cid = random_token()
         secret = random_token() if method != "none" else ""
         client = dict(
@@ -334,7 +370,7 @@ class OAuth:
         self.save(
             {
                 **self.data,
-                "clients": {**clients, cid: {**client, "hash": digest(secret)}},
+                "clients": {**clients, cid: {**client, "created_at": now, "hash": digest(secret)}},
             }
         )
         if secret:
@@ -363,7 +399,7 @@ class OAuth:
             and re.fullmatch(r"[A-Za-z0-9_-]{43}", p.get("code_challenge", ""))
         )
         check(p.get("resource", self.resource) == self.resource, "invalid_target")
-        scope = p.get("scope", "mcp:tools")
+        scope = " ".join(dict.fromkeys(p.get("scope", "mcp:tools").split(" ")))
         check(
             "mcp:tools" in scope.split(" ") and set(scope.split(" ")) <= set(SCOPES),
             "invalid_scope",
@@ -422,6 +458,12 @@ class OAuth:
                 self.failures.append(now)
                 raise Invalid("access_denied", 403)
             self.failures.clear()
+            cid = params["client_id"]
+            client = self.client(cid)
+            if cid != self.cfg.client and "approved_at" not in client:
+                clients = self.data["clients"].copy()
+                clients[cid] = {**client, "approved_at": now}
+                self.save({**self.data, "clients": clients})
             code = random_token()
             self.codes[digest(code)] = {**entry, "expires": now + 90}
             query["code"] = code
@@ -496,7 +538,7 @@ class OAuth:
                     del remaining[family]
                     self.save({**self.data, "families": remaining})
                 raise Invalid("invalid_grant")
-            scope = record["scope"]
+            scope = " ".join(dict.fromkeys(record["scope"].split()))
             check(
                 p.get("resource", self.resource) == record["resource"], "invalid_grant"
             )
@@ -504,7 +546,7 @@ class OAuth:
                 set(p.get("scope", scope).split()) == set(scope.split()),
                 "invalid_scope",
             )
-            used = [*record["used"], hashed]
+            used = [*record["used"], hashed][-MAX_USED:]
         else:
             raise Invalid("unsupported_grant_type")
         claims = dict(
@@ -528,7 +570,10 @@ class OAuth:
                 hash=digest(refresh),
                 used=used,
             )
-            self.save({**self.data, "families": {**families, family: record}})
+            updated = {**families, family: record}
+            if len(updated) > MAX_FAMILIES:
+                del updated[next(iter(updated))]
+            self.save({**self.data, "families": updated})
             result["refresh_token"] = refresh
         result["access_token"] = jwt.encode(claims, self.cfg.key, algorithm="HS256")
         return JSONResponse(result, headers=CACHE)

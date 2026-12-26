@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from pathlib import Path
 import re
 import time
 from unittest.mock import Mock
@@ -192,14 +193,6 @@ def test_redirect(c, uri):
 def test_metadata(c, bad):
     assert c.post(o.REGISTER, json={"redirect_uris": [URI], **bad}).status_code == 400
 
-
-def test_cap(c, monkeypatch):
-    monkeypatch.setattr(o, "MAX_CLIENTS", 1)
-    for status in (201, 429):
-        assert (
-            c.post(o.REGISTER, json={"redirect_uris": list(o.DEFAULTS)}).status_code
-            == status
-        )
 
 
 @pytest.mark.parametrize(
@@ -441,3 +434,87 @@ def test_form_only(c):
         ).status_code
         == 400
     )
+
+
+def register(c):
+    response = c.post(o.REGISTER, json={"redirect_uris": [URI]})
+    assert response.status_code == 201
+    return response.json()["client_id"]
+
+
+def test_registration_eviction(c):
+    ids = [register(c) for _ in range(100)]
+    latest = register(c)
+    assert list(c.app.provider.data["clients"]) == ids[1:] + [latest]
+
+
+def test_approved_capacity(c, monkeypatch):
+    monkeypatch.setattr(o, "MAX_CLIENTS", 2)
+    approved = register(c)
+    code(c, client_id=approved)
+    register(c)
+    latest = register(c)
+    assert list(c.app.provider.data["clients"]) == [approved, latest]
+    monkeypatch.setattr(o, "MAX_CLIENTS", 3)
+    monkeypatch.setattr(o, "REGISTRATION_TTL", 0)
+    latest = register(c)
+    assert list(c.app.provider.data["clients"]) == [approved, latest]
+    code(c, client_id=latest)
+    monkeypatch.setattr(o, "MAX_CLIENTS", 2)
+    assert c.post(o.REGISTER, json={"redirect_uris": [URI]}).status_code == 429
+
+
+def test_discovery_probes(c):
+    for _ in range(15):
+        assert c.post("/mcp").status_code == 401
+    for path in (o.RESOURCE, o.DISCOVERY):
+        assert c.get(path).status_code == 200
+    cid = register(c)
+    data = dict(POST, client_id=cid, code=code(c, client_id=cid))
+    del data["client_secret"]
+    assert c.post(o.TOKEN, data=data).status_code == 200
+
+
+def test_invalid_credentials_lock_out(c):
+    for _ in range(10):
+        assert mcp(c, "invalid").status_code == 401
+    assert mcp(c, "invalid").status_code == 429
+
+
+def test_example_secrets():
+    lines = (Path(__file__).parents[1] / ".env.example").read_text().splitlines()
+    for name in ("SIGNING_KEY", "APPROVAL_SECRET", "STATIC_CLIENT_SECRET"):
+        assert f"# {o.PREFIX}{name}=" in lines
+
+
+@pytest.mark.parametrize("name", ["SIGNING_KEY", "APPROVAL_SECRET"])
+@pytest.mark.parametrize("value", ["  # " + "comment" * 8, "   "])
+def test_secret_validation(name, value):
+    env = {o.PREFIX + "SIGNING_KEY": KEY, o.PREFIX + "APPROVAL_SECRET": OWNER}
+    env[o.PREFIX + name] = value
+    with pytest.raises(ValueError, match=name):
+        o.Settings(env)
+
+
+def test_refresh_limits(c, monkeypatch):
+    monkeypatch.setattr(o, "MAX_FAMILIES", 2)
+    monkeypatch.setattr(o, "MAX_USED", 2)
+    tokens = [c.post(o.TOKEN, data=dict(POST, code=code(c))).json()["refresh_token"]
+              for _ in range(3)]
+    token = tokens[-1]
+    history = []
+    for _ in range(3):
+        history.append(o.digest(token))
+        data = dict(POST, grant_type="refresh_token", refresh_token=token)
+        token = c.post(o.TOKEN, data=data).json()["refresh_token"]
+    families = c.app.provider.data["families"]
+    assert list(families) == [t.split(".")[0] for t in tokens[1:]]
+    assert families[token.split(".")[0]]["used"] == history[-2:]
+
+
+def test_duplicate_scope(c):
+    scope = "offline_access" + " mcp:tools" * 400
+    result = c.post(o.TOKEN, data=dict(POST, code=code(c, scope=scope))).json()
+    assert result["scope"] == "offline_access mcp:tools"
+    assert len(result["access_token"]) < 4096
+    assert mcp(c, result["access_token"]).status_code == 200

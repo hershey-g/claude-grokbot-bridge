@@ -293,10 +293,14 @@ class BearerAuth:
             return
         path = scope.get("path")
         provider = self.provider if path == "/mcp" else None
+        probe = provider is not None and not any(
+            name.lower() == b"authorization" for name, _ in scope.get("headers", [])
+        )
         if self.cf_access is not None:
             jwt_ = _header(scope, CF_JWT_HEADER).decode("latin-1")
             if await run_in_threadpool(self.cf_access.verify, jwt_) is None:
-                self.limiter.fail(key)
+                if not probe:
+                    self.limiter.fail(key)
                 extra = [(b"www-authenticate", self._challenge(provider))] if provider else None
                 await _respond(send, 401, b'{"error":"unauthorized"}', extra)
                 return
@@ -307,7 +311,8 @@ class BearerAuth:
         header = _header(scope, b"authorization")
         if not hmac.compare_digest(header, self._expected) and not (provider and provider.valid(header)):
             challenge = self._challenge(provider, invalid_token=bool(header))
-            self.limiter.fail(key)
+            if not probe:
+                self.limiter.fail(key)
             await _respond(send, 401, b'{"error":"unauthorized"}', [(b"www-authenticate", challenge)])
             return
         await self.app(scope, receive, send)
