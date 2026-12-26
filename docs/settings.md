@@ -82,6 +82,12 @@ Each account has its own key, limits and history, and cannot see the others:
 Claude Code and Codex get `list_grokbot_targets`, `send_to_grokbot`, `get_grokbot_reply` and `list_grokbot_messages`.
 A message or reply can be up to 32,768 bytes. Each key allows 60 requests a minute in this direction.
 
+Only a reply from the target bot sets `acknowledged` to `true`. For a queued message, poll
+`get_grokbot_reply` with its `request_id`. Webhook failures raise a tool error immediately.
+Set `GROKBOT_ACK_TIMEOUT_SECONDS` to a positive finite number of seconds (default 120).
+After that interval, polling or listing marks a still-queued message as an error.
+Polling raises a tool error and `list_grokbot_messages` shows the reason.
+
 ## Doing it without setup
 
 Set the values from `.env.example` as environment variables, run `uv sync --locked --no-dev`, and start

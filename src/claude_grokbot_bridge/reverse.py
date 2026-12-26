@@ -9,6 +9,7 @@ import asyncio
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -37,6 +38,12 @@ from .redact import redact
 REPLY_TOKEN_ENV = "GROKBOT_BRIDGE_REPLY_TOKEN"
 PUBLIC_URL_ENV = "GROKBOT_BRIDGE_PUBLIC_URL"
 DEFAULT_PORT = 8791
+ACK_TIMEOUT_ENV = "GROKBOT_ACK_TIMEOUT_SECONDS"
+DELIVERY_FAILED = "Webhook delivery failed — target bot never received the message."
+PENDING = (
+    "Not yet acknowledged by target bot; poll get_grokbot_reply to confirm receipt. "
+    "Do not treat as received until acknowledged is true."
+)
 # Grok Bot may choose the webhook secret, so it only has to reach this length.
 MIN_WEBHOOK_SECRET = 16
 INSTRUCTIONS = (
@@ -82,6 +89,19 @@ class BridgeConfigError(ValueError):
 def require(condition, reason="the messages config file is not in the expected format"):
     if not condition:
         raise BridgeConfigError(reason)
+
+
+class DeliveryError(ToolError):
+    """Only for bridge-generated errors safe to return through MCP."""
+
+
+def ack_timeout(value):
+    try:
+        seconds = float(value)
+    except (ValueError, TypeError, OverflowError):
+        seconds = 0
+    require(math.isfinite(seconds) and seconds > 0, f"{ACK_TIMEOUT_ENV} must be a positive finite number")
+    return seconds
 
 
 def unique(pairs):
@@ -196,7 +216,8 @@ def valid_text(value):
 
 
 class Bridge:
-    def __init__(self, path, db_path, *, reply_token, public, loopback=False, rpm=60):
+    def __init__(self, path, db_path, *, reply_token, public, loopback=False, rpm=60, ack_timeout_seconds=120):
+        self.ack_timeout = ack_timeout(ack_timeout_seconds)
         self.reply_token = reply_token
         self.public = public_url(public)
         self.tokens, self.targets, self.keys = load_config(path, reply_token, loopback)
@@ -221,6 +242,14 @@ class Bridge:
         CREATE INDEX IF NOT EXISTS threads ON requests(thread_id, source_account);
         CREATE INDEX IF NOT EXISTS recent ON requests(source_account, created_at);
         """)
+
+        # Keep existing databases compatible and derive acknowledgment from the only
+        # successful terminal state. Store the original deadline for repeat polls.
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_xinfo(requests)")}
+        if "acknowledged" not in columns:
+            self.db.execute("ALTER TABLE requests ADD COLUMN acknowledged INTEGER AS (status='replied')")
+        if "expired_after" not in columns:
+            self.db.execute("ALTER TABLE requests ADD COLUMN expired_after REAL")
 
     def authenticate(self, request, callback):
         headers = request.headers.getlist("authorization")
@@ -248,11 +277,11 @@ class Bridge:
         hits.append(now)
         return owner
 
-    def finish(self, account, rid, status, reply):
+    def finish(self, account, rid, status, reply, *, expired_after=None):
         changed = self.db.execute(
-            """UPDATE requests SET status=?, reply=?, updated_at=?
+            """UPDATE requests SET status=?, reply=?, updated_at=?, expired_after=?
           WHERE source_account=? AND request_id=? AND status='queued'""",
-            (status, redact(reply, self.keys), time.time(), account, rid),
+            (status, redact(reply, self.keys), time.time(), expired_after, account, rid),
         ).rowcount
         if changed and rid in self.events:
             self.events[rid][0].set()
@@ -288,10 +317,39 @@ class Bridge:
             {}, 200 if self.finish(row[0], rid, status, body["reply"]) else 409
         )
 
+    def message_result(self, account, row, *, history=False):
+        rid = row["request_id"]
+        if row["status"] == "queued" and time.time() - row["created_at"] >= self.ack_timeout:
+            error = self.timeout_message(self.ack_timeout)
+            self.finish(account, rid, "error", error, expired_after=self.ack_timeout)
+            row = self.db.execute(
+                "SELECT * FROM requests WHERE source_account=? AND request_id=?", (account, rid)
+            ).fetchone()
+
+        out = dict(row)
+        expired_after = out.pop("expired_after")
+        out["acknowledged"] = bool(out["acknowledged"])
+        if not history:
+            for field in ("source_account", "message", "project", "created_at", "updated_at"):
+                out.pop(field)
+            if expired_after is not None:
+                raise DeliveryError(self.timeout_message(expired_after))
+        if out["status"] == "queued":
+            out.pop("reply")
+            out["note"] = PENDING
+        elif out["status"] == "error":
+            out["error"] = out.pop("reply")
+        return out
+
+    @staticmethod
+    def timeout_message(seconds):
+        timeout = str(seconds).removesuffix(".0")
+        return f"Target bot did not acknowledge this message within {timeout}s — treat as NOT received."
+
     async def result(self, account, rid, wait):
         def read():
             return self.db.execute(
-                """SELECT status,request_id,thread_id,target_bot,reply FROM requests
+                """SELECT * FROM requests
              WHERE source_account=? AND request_id=?""",
                 (account, rid),
             ).fetchone()
@@ -299,11 +357,12 @@ class Bridge:
         row = read()
         if not row:
             raise ToolError("not found")
-        if row["status"] == "queued" and wait > 0:
+        remaining = self.ack_timeout - (time.time() - row["created_at"])
+        if row["status"] == "queued" and wait > 0 and remaining > 0:
             entry = self.events.setdefault(rid, [asyncio.Event(), 0])
             entry[1] += 1
             try:
-                await asyncio.wait_for(entry[0].wait(), min(wait, 25))
+                await asyncio.wait_for(entry[0].wait(), min(wait, 25, remaining))
             except TimeoutError:
                 pass
             finally:
@@ -311,13 +370,7 @@ class Bridge:
                 if not entry[1]:
                     del self.events[rid]
             row = read()
-        out = dict(row)
-        if out["status"] == "queued":
-            out.pop("reply")
-            out["note"] = "Poll get_grokbot_reply with this request_id."
-        elif out["status"] == "error":
-            out["error"] = out.pop("reply")
-        return out
+        return self.message_result(account, row)
 
     async def dispatch(self, account, target_bot, message, project, thread_id, wait):
         target = self.targets.get(target_bot)
@@ -337,7 +390,10 @@ class Bridge:
         tid = thread_id or str(uuid4())
         now = time.time()
         self.db.execute(
-            "INSERT INTO requests VALUES(?,?,?,?,?,?,'queued',?,?,NULL)",
+            """INSERT INTO requests (
+                request_id, thread_id, source_account, target_bot, project, message,
+                status, created_at, updated_at
+            ) VALUES(?,?,?,?,?,?,'queued',?,?)""",
             (
                 rid,
                 tid,
@@ -375,11 +431,9 @@ class Bridge:
                     "POST", target["webhook_url"], content=data, headers=headers
                 ) as response:
                     response.raise_for_status()
-        except asyncio.CancelledError:
-            self.finish(account, rid, "error", "Webhook delivery cancelled")
-            raise
-        except (httpx.HTTPError, TimeoutError, httpx.InvalidURL):
-            self.finish(account, rid, "error", "Webhook delivery failed")
+        except (asyncio.CancelledError, Exception):
+            if self.finish(account, rid, "error", DELIVERY_FAILED):
+                raise DeliveryError(DELIVERY_FAILED) from None
         return await self.result(account, rid, wait)
 
     def server(self, account):
@@ -453,7 +507,7 @@ class Bridge:
               AND (? IS NULL OR thread_id=?) ORDER BY created_at DESC LIMIT ?""",
                 (account, thread_id, thread_id, max(1, min(100, limit))),
             )
-            return {"messages": [dict(row) for row in rows]}
+            return {"messages": [self.message_result(account, row, history=True) for row in rows.fetchall()]}
 
         return mcp
 
@@ -538,6 +592,8 @@ class SafeMCP(FastMCP):
         except Exception as exc:
             # SDK validation errors can echo the original input. Pass on fixed text only.
             for reason in (exc, exc.__cause__):
+                if isinstance(reason, DeliveryError):
+                    raise ToolError(str(reason)) from None
                 if isinstance(reason, ToolError) and str(reason) in SAFE_ERRORS:
                     raise ToolError(str(reason)) from None
             raise ToolError("invalid request") from None
@@ -557,6 +613,7 @@ def from_env(env):
     bridge = Bridge(
         env["GROKBOT_BRIDGE_CONFIG"],
         Path(env.get("GROKBOT_BRIDGE_DB") or "messages.sqlite3"),
+        ack_timeout_seconds=env.get(ACK_TIMEOUT_ENV, 120),
         reply_token=secret_value(env, REPLY_TOKEN_ENV),
         public=env.get(PUBLIC_URL_ENV) or f"http://127.0.0.1:{port}",
         loopback=env.get("GROKBOT_BRIDGE_ALLOW_LOOPBACK_WEBHOOK") == "1",

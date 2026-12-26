@@ -9,6 +9,7 @@ from uuid import uuid4
 import anyio
 import httpx
 import pytest
+from mcp.server.fastmcp.exceptions import ToolError
 from starlette.testclient import TestClient
 
 from claude_grokbot_bridge.reverse import (
@@ -329,8 +330,12 @@ def test_flow(client, caplog):
     history = call(c, h, "list_grokbot_messages")
     for token in [A, B, R, S]:
         assert token not in str(history) + str(got) + caplog.text
-    failed = call(c, h, message="fail")
-    assert failed["status"] == "error" and "hooks.example.com" not in str(failed)
+    assert got["acknowledged"] is True
+    assert history["messages"][0]["acknowledged"] is True
+    assert call(c, h, message="fail", bad=True) == FAILURE
+    failed = call(c, h, "list_grokbot_messages")["messages"][0]
+    assert failed["status"] == "error" and failed["acknowledged"] is False
+    assert failed["error"] == FAILURE
 
 
 def test_wait(client):
@@ -342,7 +347,8 @@ def test_wait(client):
         assert c.post(
             "/api/reply/" + rid, headers=auth(R), json={"reply": "done"}
         ).is_success
-        assert future.result(timeout=2)["reply"] == "done"
+        result = future.result(timeout=2)
+        assert result["reply"] == "done" and result["acknowledged"] is True
 
 
 VARIANTS = [
@@ -556,15 +562,20 @@ def test_wait_timeout(client):
     assert not client.bridge.events
 
 
-@pytest.mark.parametrize("exc", [httpx.TimeoutException, TimeoutError])
+FAILURE = "Webhook delivery failed — target bot never received the message."
+
+
+@pytest.mark.parametrize("exc", [httpx.ConnectError, httpx.TimeoutException, TimeoutError, httpx.InvalidURL])
 def test_delivery_timeout(client, monkeypatch, exc):
     async def timeout(self, req):
         raise exc(f"{req.url} {S}")
 
     monkeypatch.setattr(httpx.MockTransport, "handle_async_request", timeout)
-    result = call(client, session(client))
-    assert result["status"] == "error"
-    assert result["error"] == "Webhook delivery failed"
+    h = session(client)
+    assert call(client, h, bad=True) == FAILURE
+    result, = call(client, h, "list_grokbot_messages")["messages"]
+    assert result["status"] == "error" and result["acknowledged"] is False
+    assert result["error"] == FAILURE
     assert S not in str(result) and "hooks.example.com" not in str(result)
     assert client.bridge.db.execute("SELECT status FROM requests").fetchone()[0] == "error"
 
@@ -589,10 +600,52 @@ def test_cancel_delivery(client, monkeypatch):
         await asyncio.sleep(0)
         assert rid in bridge.events
         task.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(ToolError, match=FAILURE):
             await task
-        assert (await waiter)["status"] == "error"
+        result = await waiter
+        assert result["status"] == "error" and result["acknowledged"] is False
+        assert result["error"] == FAILURE
         assert not bridge.events
         assert bridge.db.execute("SELECT status FROM requests").fetchone()[0] == "error"
 
     client.portal.call(asyncio.wait_for, run(), 5)
+
+
+@pytest.mark.parametrize("first", ["get", "list"])
+def test_ack_deadline(client, first):
+    h = session(client)
+    sent = call(client, h)
+    rid = sent["request_id"]
+
+    def poll(**kwargs):
+        return call(client, h, "get_grokbot_reply", request_id=rid, wait_seconds=0, **kwargs)
+
+    def history():
+        return call(client, h, "list_grokbot_messages")["messages"][0]
+
+    for row in (sent, poll(), history()):
+        assert row["status"] == "queued" and row["acknowledged"] is False
+        assert row["note"] == (
+            "Not yet acknowledged by target bot; poll get_grokbot_reply to confirm receipt. "
+            "Do not treat as received until acknowledged is true."
+        )
+    db = client.bridge.db
+    db.execute("UPDATE requests SET created_at=created_at-121")
+    error = "Target bot did not acknowledge this message within 120s — treat as NOT received."
+    if first == "get":
+        assert poll(bad=True) == error
+    else:
+        assert history()["error"] == error
+    assert tuple(db.execute("SELECT status, acknowledged, reply FROM requests").fetchone()) == ("error", 0, error)
+    assert poll(bad=True) == error
+    row = history()
+    assert row["status"] == "error" and row["acknowledged"] is False
+    assert row["error"] == error
+
+
+def test_wait_stops_at_ack_deadline(client):
+    client.bridge.ack_timeout = 0.02
+    assert call(client, session(client), wait_seconds=1, bad=True) == (
+        "Target bot did not acknowledge this message within 0.02s — treat as NOT received."
+    )
+    assert not client.bridge.events
