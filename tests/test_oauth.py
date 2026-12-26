@@ -104,6 +104,29 @@ def test_cf_access_oauth_challenge(cfg, monkeypatch, claims):
     assert response.headers["www-authenticate"] == expected
 
 
+@pytest.mark.parametrize("assertion", ["invalid", "valid", ""])
+def test_cf_access_oauth_probe_lockout(cfg, monkeypatch, assertion):
+    cfg.cf_access_team = "example"
+    cfg.cf_access_aud = "audience"
+    verify = Mock(side_effect=lambda token: {"sub": "owner"} if token == "valid" else None)
+    monkeypatch.setattr(server.CfAccess, "verify", verify)
+    header = "cf-access-jwt-assertion"
+    headers = {header: assertion} if assertion else {}
+    expected = f'Bearer resource_metadata="{BASE}{o.RESOURCE}"'
+    with TestClient(server.build_app(cfg)[0], follow_redirects=False) as client:
+        for _ in range(10):
+            response = client.post("/mcp", headers=headers)
+            assert response.status_code == 401
+            assert response.headers["www-authenticate"] == expected
+        if assertion == "invalid":
+            assert client.post("/mcp", headers=headers).status_code == 429
+            return
+        assert client.post("/mcp", headers=headers).status_code == 401
+        client.headers[header] = "valid"
+        assert client.get(o.RESOURCE).status_code == 200
+        assert client.post(o.TOKEN, data=dict(POST, code=code(client))).status_code == 200
+
+
 def test_discovery(c):
     for path in [o.RESOURCE, o.RESOURCE + "/mcp"]:
         assert c.get(path).json() == dict(

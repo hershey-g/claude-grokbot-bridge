@@ -299,7 +299,7 @@ class BearerAuth:
         if self.cf_access is not None:
             jwt_ = _header(scope, CF_JWT_HEADER).decode("latin-1")
             if await run_in_threadpool(self.cf_access.verify, jwt_) is None:
-                if not probe:
+                if jwt_ or not probe:
                     self.limiter.fail(key)
                 extra = [(b"www-authenticate", self._challenge(provider))] if provider else None
                 await _respond(send, 401, b'{"error":"unauthorized"}', extra)
