@@ -265,6 +265,16 @@ class OAuth:
                 self.dispatch, path, request.method, params, auth
             )
         except Invalid as exc:
+            if (
+                path == TOKEN
+                and exc.error == "invalid_client"
+                and re.match(r"basic(?:\s|$)", request.headers.get("authorization", ""), re.I)
+            ):
+                return JSONResponse(
+                    {"error": exc.error},
+                    401,
+                    headers={**CACHE, "WWW-Authenticate": 'Basic realm="oauth"'},
+                )
             return JSONResponse({"error": exc.error}, exc.status, headers=CACHE)
         except (ValueError, RecursionError):
             return JSONResponse({"error": "invalid_request"}, 400, headers=CACHE)
@@ -427,7 +437,10 @@ class OAuth:
             check(
                 method == "none" and auth[0][:6].lower() == "basic ", "invalid_client"
             )
-            raw = base64.b64decode(auth[0][6:], validate=True).decode()
+            try:
+                raw = base64.b64decode(auth[0][6:], validate=True).decode()
+            except ValueError as exc:
+                raise Invalid("invalid_client") from exc
             user, sep, password = raw.partition(":")
             check(sep and (not cid or cid == unquote_plus(user)), "invalid_client")
             cid, secret, method = (

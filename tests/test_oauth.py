@@ -267,6 +267,41 @@ def test_exchange_errors(c, bad, caplog):
         assert secret not in r.text + caplog.text
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"auth": ("unknown", "confidential")},
+        {"auth": ("static", "wrong")},
+        {"headers": {"Authorization": "Basic"}},
+        {"headers": {"Authorization": "Basic !!!"}},
+        {"headers": {"Authorization": "Basic /w=="}},
+        {"headers": {"Authorization": "basic bm9jb2xvbg=="}},
+    ],
+)
+def test_basic_auth_failure(c, kwargs):
+    r = c.post(o.TOKEN, data={"grant_type": "authorization_code"}, **kwargs)
+    assert r.status_code == 401
+    assert r.json()["error"] == "invalid_client"
+    assert r.headers["www-authenticate"] == 'Basic realm="oauth"'
+    assert r.headers["cache-control"] == "no-store"
+    assert r.headers["pragma"] == "no-cache"
+
+
+def test_basic_auth_success(c):
+    data = {**POST, "code": code(c)}
+    auth = (data.pop("client_id"), data.pop("client_secret"))
+    r = c.post(o.TOKEN, data=data, auth=auth)
+    assert r.status_code == 200
+    assert r.json()["access_token"]
+
+
+def test_client_secret_post_failure(c):
+    r = c.post(o.TOKEN, data={**POST, "client_secret": "wrong"})
+    assert r.status_code == 400
+    assert r.json()["error"] == "invalid_client"
+    assert "www-authenticate" not in r.headers
+
+
 @pytest.mark.parametrize("method", o.METHODS)
 def test_dynamic(c, cfg, method):
     client = c.post(
