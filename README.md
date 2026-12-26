@@ -145,6 +145,59 @@ Copy the line it prints into the field that asks for it, then run `clear`. Never
 Typing works only for a session that is open in tmux. Start it like this, so the bridge can be sure which
 session is which: `tmux new -s work`, then `claude --resume SESSION-ID` or `codex resume SESSION-ID`.
 
+## Optional OAuth for ChatGPT
+
+Keep the existing static bearer configured. OAuth gives approved clients the
+same access to MCP tools, including the same repository allowlist and
+blocklist. Sending still requires its separate header. Leave all
+`SESSION_MCP_OAUTH_*` variables unset for bearer-only operation.
+
+1. Set `SESSION_MCP_OAUTH_PUBLIC_BASE_URL` to the external HTTPS origin
+   (for example `https://bridge.example.com`, without `/mcp`). Add the
+   hostname to `SESSION_BRIDGE_ALLOWED_HOSTS`. Route `/.well-known/*`,
+   `/oauth/*` and `/mcp` to the same bridge. Keep query strings, credentials,
+   request bodies and redirect locations out of proxy logs. Configured
+   Cloudflare Access checks remain in force on all these routes. A connector
+   unable to supply the required assertion cannot use that deployment.
+2. Generate independent random values for `SESSION_MCP_OAUTH_SIGNING_KEY`
+   (at least 32 bytes) and `SESSION_MCP_OAUTH_APPROVAL_SECRET`, for example
+   by running `openssl rand -hex 32` twice. Keep both private. Partial
+   configuration fails startup. Run `uv run claude-grokbot-bridge sessions --check` to
+   validate the environment and restart the service.
+3. In ChatGPT's custom connector settings, enter the public URL ending in
+   `/mcp`, select OAuth and use dynamic registration. The bridge advertises
+   authorization code with S256 PKCE. Request `mcp:tools` and optionally
+   `offline_access` for rotating refresh tokens. If specifying a resource,
+   send the full MCP URL at authorization and code exchange.
+4. Verify the bridge origin and callback in the browser. Enter the owner
+   passphrase only on that bridge approval page. Five wrong attempts within
+   five minutes temporarily block approvals. Forms expire after five minutes
+   and codes after 90 seconds. Access tokens last one hour. Reusing an old
+   refresh token revokes the whole family. Reconnect to authorize again.
+
+The default callbacks are `https://chatgpt.com/connector_platform_oauth_redirect`,
+`https://chatgpt.com/api/aip/p/oauth/callback` and paths under
+`https://chatgpt.com/connector/oauth/`. To trust additional exact URLs, set
+`SESSION_MCP_OAUTH_ALLOWED_REDIRECT_URIS` to a comma-separated list of HTTPS
+URLs with literal paths and no query or fragment.
+
+For manual registration set `SESSION_MCP_OAUTH_STATIC_CLIENT_ID` and
+`SESSION_MCP_OAUTH_STATIC_REDIRECT_URIS` (comma-separated, already allowed).
+Set `SESSION_MCP_OAUTH_STATIC_CLIENT_SECRET` for a confidential client using
+Basic or form authentication. Omit the secret for a public client. Enter only
+the client credentials in ChatGPT. PKCE applies to both client types.
+
+Run one bridge process per issuer. Use a dedicated persistent local
+`SESSION_MCP_OAUTH_STATE_DIR` (default `~/.session-mcp-oauth`, mode 0700,
+owned by the service user). Its 0600 state file holds up to 100 dynamic
+registrations and 100 refresh families, with SHA-256 hashes for client secrets
+and refresh tokens. Registration removes unapproved entries after 24 hours
+or evicts the oldest unapproved entry when full. New refresh families displace
+the oldest family at capacity. Replay detection covers the last 100 rotated
+tokens per family. Restarting clears pending approvals and authorization
+codes. To reset all grants and registrations, stop the service, remove the
+dedicated state file, rotate the signing key and restart.
+
 ## Direction 2: Claude Code and Codex to Grok Bot
 
 1. **Get an https address for the replies.** Follow [docs/https.md](docs/https.md). Your bot sends its answers

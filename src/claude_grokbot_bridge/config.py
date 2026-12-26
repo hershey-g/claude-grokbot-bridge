@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from .oauth import Settings as OAuthSettings
     from .federation import Peer
 
 from .exclude import Blocklist, BlocklistError, normalize_repos, path_excluded, repo_is_excluded, set_blocklist
@@ -224,6 +225,15 @@ def install_blocklist(env) -> None:
         raise ConfigError(str(exc)) from None
 
 
+def oauth_settings(env) -> OAuthSettings | None:
+    # setup.sh loads config before the server dependencies are installed.
+    if not any(k.startswith("SESSION_MCP_OAUTH_") and v for k, v in env.items()):
+        return None
+    from .oauth import settings
+
+    return settings(env)
+
+
 @dataclass
 class Config:
     token: str = field(repr=False)
@@ -245,7 +255,14 @@ class Config:
     remote_settings: str = ""
     peers: tuple[Peer, ...] = ()
 
+    oauth: OAuthSettings | None = field(default_factory=lambda: oauth_settings(os.environ), repr=False)
+
     def __post_init__(self) -> None:
+        if self.oauth:
+            values = [self.token, self.oauth.key, self.oauth.owner]
+            values.extend(x for x in (self.oauth.secret, self.send_token, self.webhook_secret) if x)
+            if len(set(values)) != len(values):
+                raise ConfigError("OAuth credentials must be distinct")
         check_bind_host(self.host)
         self.allowed_repos = normalize_repos(self.allowed_repos)
         if self.webhook_secret and hmac_equal(self.webhook_secret, self.token):
@@ -270,6 +287,8 @@ class Config:
     @property
     def credentials(self) -> tuple[str, ...]:
         values = {self.token, self.send_token, self.webhook_secret}
+        if self.oauth:
+            values.update((self.oauth.key, self.oauth.owner, self.oauth.secret))
         for peer in self.peers:
             values.update((peer.token, peer.send_token))
         return tuple(sorted(values - {""}, key=len, reverse=True))
@@ -321,6 +340,7 @@ class Config:
             cf_access_aud=cf_aud,
             enable_cloud=_flag(env, "SESSION_BRIDGE_ENABLE_CLOUD"),
             remote_settings=env.get("SESSION_BRIDGE_REMOTE_SETTINGS", ""),
+            oauth=oauth_settings(env),
             peers=peers,
         )
         return cfg
