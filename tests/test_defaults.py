@@ -75,6 +75,7 @@ def test_messages_server_does_not_start_with_a_weak_key(monkeypatch, tmp_path, v
 
 
 @pytest.mark.parametrize("extra", [
+    *({"GROKBOT_ACK_TIMEOUT_SECONDS": value} for value in ("", "bad", "0", "-1", "inf", "nan")),
     {"GROKBOT_BRIDGE_HOST": "0.0.0.0"}, {"GROKBOT_BRIDGE_PORT": "x"}, {"GROKBOT_BRIDGE_PUBLIC_URL": "http://bridge.example.com"},
     {"GROKBOT_BRIDGE_PUBLIC_URL": "https://bridge.example.com/path"}, {"GROKBOT_BRIDGE_CONFIG": ""},
 ])
@@ -149,3 +150,19 @@ def test_workflow_is_read_only_and_pinned():
     assert re.search(r"^permissions:\n  contents: read$", text, re.M)
     uses = re.findall(r"uses: (\S+)", text)
     assert uses and all(re.fullmatch(r"[\w/-]+@[0-9a-f]{40}", item) for item in uses)
+
+
+def test_messages_ack_timeout_from_env(tmp_path):
+    config = tmp_path / "messages.json"
+    config.write_text(json.dumps({"accounts": {"test": {"token": key("a")}}, "targets": {}}))
+    config.chmod(0o600)
+    bridge, _ = reverse.from_env({
+        "GROKBOT_BRIDGE_CONFIG": str(config),
+        "GROKBOT_BRIDGE_DB": str(tmp_path / "db"),
+        "GROKBOT_BRIDGE_REPLY_TOKEN": key("r"),
+        "GROKBOT_ACK_TIMEOUT_SECONDS": "3.25",
+    })
+    try:
+        assert bridge.ack_timeout == 3.25
+    finally:
+        bridge.db.close()
