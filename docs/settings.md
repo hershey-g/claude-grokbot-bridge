@@ -79,6 +79,10 @@ Each account has its own key, limits and history, and cannot see the others:
 
 `read_transcript` and `send_message` are older names that still work.
 
+If `target_bot` is omitted, null or blank, the bridge uses the only bot allowed
+for that account. If several bots are available, choose one explicitly using
+`list_grokbot_targets`.
+
 Claude Code and Codex get `list_grokbot_targets`, `send_to_grokbot`, `get_grokbot_reply` and `list_grokbot_messages`.
 A message or reply can be up to 32,768 bytes. Each key allows 60 requests a minute in this direction.
 

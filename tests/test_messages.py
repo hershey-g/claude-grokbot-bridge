@@ -382,7 +382,10 @@ def test_blocklist_lets_other_text_through(client):
 def test_size_limits(client):
     h = session(client)
     for field in ("project", "target_bot", "thread_id"):
-        for bad in ("x" * 129, " ", "a\nb"):
+        invalid = ["x" * 129, "a\nb"]
+        if field != "target_bot":
+            invalid.append(" ")
+        for bad in invalid:
             call(client, h, bad=True, **{field: bad})
     for msg in (" ", "x" * 32769, "é" * 16385):
         assert call(client, h, bad=True, message=msg) == "invalid message"
@@ -649,3 +652,23 @@ def test_wait_stops_at_ack_deadline(client):
         "Target bot did not acknowledge this message within 0.02s — treat as NOT received."
     )
     assert not client.bridge.events
+
+
+@pytest.mark.parametrize("key", [A, B])
+def test_default_target(client, key):
+    h = session(client, key)
+    tools = rpc(client, h, "tools/list").json()["result"]["tools"]
+    send = next(t for t in tools if t["name"] == "send_to_grokbot")
+    schema = send["inputSchema"]
+    assert "target_bot" not in schema["required"]
+    assert "message" in schema["required"]
+    assert "only bot allowed" in send["description"]
+    expected = "my-bot" if key == A else "team-bot"
+    for args in ({}, {"target_bot": None}, {"target_bot": ""}, {"target_bot": "  "}):
+        result = rpc(client, h, "tools/call", name="send_to_grokbot",
+                     arguments=dict(message="hello", wait_seconds=0, **args)).json()["result"]
+        assert not result["isError"], result
+        assert json.loads(client.sent.get_nowait().content)["target_bot"] == expected
+    client.bridge.targets["another"] = dict(client.bridge.targets[expected])
+    assert call(client, h, target_bot=None, bad=True) == "invalid request"
+    assert client.sent.empty()
