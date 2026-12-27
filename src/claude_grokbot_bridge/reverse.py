@@ -48,6 +48,8 @@ PENDING = (
 MIN_WEBHOOK_SECRET = 16
 INSTRUCTIONS = (
     "Use send_to_grokbot to message one of the owner's Grok Bot assistants. "
+    "Omit target_bot to use the only bot allowed for this account. "
+    "If several are available, specify target_bot explicitly. "
     "When a task came from a Grok Bot, report back to that bot when you finish, when "
     "you get stuck, or when you need a decision, approval, file or other information "
     "from the owner. Name the task and say what you did or found with links, what is "
@@ -474,12 +476,18 @@ class Bridge:
             )
         )
         async def send_to_grokbot(
-            target_bot: str,
             message: str,
+            target_bot: str | None = None,
             project: str | None = None,
             thread_id: str | None = None,
             wait_seconds: int = 20,
         ) -> dict[str, object]:
+            if not target_bot or not target_bot.strip():
+                allowed = [name for name, bot in self.targets.items()
+                           if account in bot["allowed_accounts"]]
+                if len(allowed) != 1:
+                    raise ToolError("Specify target_bot from list_grokbot_targets")
+                target_bot = allowed[0]
             check(target_bot, project, thread_id)
             if not valid_text(message):
                 raise ToolError("invalid message")
