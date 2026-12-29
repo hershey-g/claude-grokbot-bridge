@@ -217,8 +217,10 @@ dedicated state file, rotate the signing key and restart.
    To answer, send an HTTPS POST to "reply_url". Do this only if it starts with
    https://bridge.example.com/api/reply/ and never send the reply key anywhere else.
    Header: Authorization: Bearer <the reply key saved in your private settings>
-   JSON body: {"reply": "your answer", "status": "replied"}
-   Use "status": "error" if you could not do it. You can answer each message once.
+   For progress, post {"reply": "Working on it"}.
+   For the answer, post {"reply": "Review complete", "status": "replied", "final": true}
+   to the same URL.
+   Use "status": "error" if you could not do it.
    Keep secrets out of the answer.
    ```
 
@@ -251,6 +253,29 @@ dedicated state file, rotate the signing key and restart.
    expect a sign-in this project does not have.
 
 6. **Try it.** Tell Claude Code or Codex: "Ask my-bot to say hello, and show me the answer."
+
+### Follow-up replies
+
+By default, each request accepts up to five replies within 30 minutes of creation.
+Set `GROKBOT_REPLY_LIMIT` (1–50, default 5) and `GROKBOT_REPLY_WINDOW_SECONDS`
+(1–86400, default 1800) in the bridge environment to change these bounds.
+The window also caps the initial acknowledgement timeout. Each reply allows
+32 KiB of UTF-8 text in a 64 KiB JSON body.
+
+During the window, repeating the same text, status and `final` flag succeeds
+without adding another reply, even after closure. A new reply returns HTTP 409
+with `reply_limit` at capacity or `reply_closed` after a final reply, expiry
+or delivery failure.
+
+Send, poll and history results include an ordered `replies` array. Each entry
+contains a one-based `sequence`, `status` and `reply`. After a progress update,
+poll `get_grokbot_reply` with the same `request_id` until the answer arrives
+or `reply_closed` is true. Skip sequences already seen. Only the first reply
+uses `wait_seconds`.
+
+After expiry the array is empty. The bridge deletes expired rows at startup
+and every minute while running. The latest redacted `reply` or `error` stays
+in persistent history.
 
 ## Check that it works
 
@@ -314,7 +339,7 @@ Then delete the connector and routine in Grok Bot, your tunnel, and this folder.
 - Typing needs tmux and an exact match to one live session. If it is unsure, it refuses.
 - Tool output is never shown to the bot, only what you and the AI wrote.
 - `finished` and `waiting` events are kept in memory and are lost at a restart.
-- A bot can answer each message once. The client has to check for the answer: nothing wakes it up.
+- Clients must poll for [follow-up replies](#follow-up-replies) after a progress update.
 - It reads the history files Claude Code and Codex keep on disk. An update to either could change them.
 - A cloud host cannot replace your own machine here, because your sessions live on your machine.
 

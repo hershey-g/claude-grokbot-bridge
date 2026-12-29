@@ -6,6 +6,7 @@ owner created in Grok Bot. The bot answers by posting to ``reply_url``.
 
 import argparse
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -217,9 +218,21 @@ def valid_text(value):
         return False
 
 
+def reply_setting(env, name, default, maximum):
+    try:
+        value = int(env.get(name, default))
+    except (ValueError, TypeError, OverflowError):
+        value = 0
+    require(1 <= value <= maximum, f"{name} must be between 1 and {maximum}")
+    return value
+
+
 class Bridge:
-    def __init__(self, path, db_path, *, reply_token, public, loopback=False, rpm=60, ack_timeout_seconds=120):
-        self.ack_timeout = ack_timeout(ack_timeout_seconds)
+    def __init__(self, path, db_path, *, reply_token, public, loopback=False, rpm=60, ack_timeout_seconds=120,
+                 env=os.environ):
+        self.reply_limit = reply_setting(env, "GROKBOT_REPLY_LIMIT", 5, 50)
+        self.reply_window = reply_setting(env, "GROKBOT_REPLY_WINDOW_SECONDS", 1800, 86400)
+        self.ack_timeout = min(ack_timeout(ack_timeout_seconds), self.reply_window)
         self.reply_token = reply_token
         self.public = public_url(public)
         self.tokens, self.targets, self.keys = load_config(path, reply_token, loopback)
@@ -241,17 +254,34 @@ class Bridge:
           request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, source_account TEXT NOT NULL,
           target_bot TEXT, project TEXT, message TEXT, status TEXT, created_at REAL,
           updated_at REAL, reply TEXT);
+        CREATE TABLE IF NOT EXISTS replies(
+          request_id TEXT NOT NULL, sequence INTEGER NOT NULL, status TEXT NOT NULL,
+          reply TEXT NOT NULL, fingerprint BLOB NOT NULL, closed TEXT, expires_at REAL NOT NULL,
+          PRIMARY KEY(request_id, sequence));
+        CREATE INDEX IF NOT EXISTS reply_expiry ON replies(expires_at);
         CREATE INDEX IF NOT EXISTS threads ON requests(thread_id, source_account);
         CREATE INDEX IF NOT EXISTS recent ON requests(source_account, created_at);
         """)
 
-        # Keep existing databases compatible and derive acknowledgment from the only
-        # successful terminal state. Store the original deadline for repeat polls.
-        columns = {row["name"] for row in self.db.execute("PRAGMA table_xinfo(requests)")}
-        if "acknowledged" not in columns:
-            self.db.execute("ALTER TABLE requests ADD COLUMN acknowledged INTEGER AS (status='replied')")
-        if "expired_after" not in columns:
-            self.db.execute("ALTER TABLE requests ADD COLUMN expired_after REAL")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in self.db.execute("PRAGMA table_xinfo(requests)")}
+            if "acknowledged" not in columns:
+                self.db.execute("ALTER TABLE requests ADD COLUMN acknowledged INTEGER AS (status='replied')")
+            if "expired_after" not in columns:
+                self.db.execute("ALTER TABLE requests ADD COLUMN expired_after REAL")
+                # Only databases predating the timeout marker need text inference.
+                pattern = re.compile(re.escape(self.timeout_message("{}")).replace(re.escape("{}"), r"([0-9]+)"))
+                legacy = self.db.execute("""
+                    SELECT request_id, reply FROM requests WHERE status='error'
+                    AND NOT EXISTS (SELECT 1 FROM replies WHERE replies.request_id=requests.request_id)
+                """).fetchall()
+                self.db.executemany(
+                    "UPDATE requests SET expired_after=? WHERE request_id=?",
+                    [(match[1], row["request_id"]) for row in legacy
+                     if (match := pattern.fullmatch(row["reply"] or ""))],
+                )
+            self.db.execute("DELETE FROM replies WHERE expires_at<=?", (time.time(),))
 
     def authenticate(self, request, callback):
         headers = request.headers.getlist("authorization")
@@ -303,6 +333,7 @@ class Bridge:
             status = body.get("status", "replied")
             if (
                 status not in ("replied", "error")
+                or not isinstance(body.get("final", False), bool)
                 or not valid_text(body.get("reply"))
                 or not isinstance(body.get("bot_name", ""), str)
             ):
@@ -310,14 +341,53 @@ class Bridge:
         except (ValueError, AttributeError, RecursionError):
             return JSONResponse({}, 400)
         rid = request.path_params["request_id"]
+        # Serialize the replay check, sequence allocation and history update.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            return self.append_reply(rid, status, body["reply"], body.get("final", False))
+
+    def append_reply(self, rid, status, reply, final):
+        now = time.time()
+        self.db.execute("DELETE FROM replies WHERE expires_at<=?", (now,))
         row = self.db.execute(
-            "SELECT source_account FROM requests WHERE request_id=?", (rid,)
+            "SELECT status, created_at FROM requests WHERE request_id=?", (rid,)
         ).fetchone()
         if not row:
             return JSONResponse({}, 404)
-        return JSONResponse(
-            {}, 200 if self.finish(row[0], rid, status, body["reply"]) else 409
+        previous = self.db.execute(
+            "SELECT fingerprint, closed, expires_at FROM replies WHERE request_id=? ORDER BY sequence",
+            (rid,),
+        ).fetchall()
+        # Compare before redaction so distinct secrets cannot collapse into one reply.
+        fingerprint = hashlib.sha256(json.dumps([status, reply, final]).encode()).digest()
+        if any(item["fingerprint"] == fingerprint for item in previous):
+            return JSONResponse({}, 200)
+        expires = row["created_at"] + self.reply_window
+        if previous:
+            expires = previous[-1]["expires_at"]
+            if previous[-1]["closed"]:
+                return JSONResponse({"error": previous[-1]["closed"]}, 409)
+        elif row["status"] != "queued" or now >= expires:
+            # Includes expired histories, legacy results and local delivery failures.
+            return JSONResponse({"error": "reply_closed"}, 409)
+        sequence = len(previous) + 1
+        if sequence > self.reply_limit:
+            return JSONResponse({"error": "reply_limit"}, 409)
+        closed = "reply_closed" if final else None
+        if sequence == self.reply_limit and not final:
+            closed = "reply_limit"
+        safe = redact(reply, self.keys)
+        self.db.execute(
+            "INSERT INTO replies VALUES(?,?,?,?,?,?,?)",
+            (rid, sequence, status, safe, fingerprint, closed, expires),
         )
+        self.db.execute(
+            "UPDATE requests SET status=?, reply=?, updated_at=? WHERE request_id=?",
+            (status, safe, now, rid),
+        )
+        if rid in self.events:
+            self.events[rid][0].set()
+        return JSONResponse({}, 200)
 
     def message_result(self, account, row, *, history=False):
         rid = row["request_id"]
@@ -329,6 +399,19 @@ class Bridge:
             ).fetchone()
 
         out = dict(row)
+        now = time.time()
+        replies = self.db.execute(
+            """SELECT sequence, status, reply, closed FROM replies
+               WHERE request_id=? AND expires_at>? ORDER BY sequence""",
+            (rid, now),
+        ).fetchall()
+        out["replies"] = [
+            dict(sequence=r["sequence"], status=r["status"], reply=r["reply"]) for r in replies
+        ]
+        if replies:
+            out["reply_closed"] = bool(replies[-1]["closed"]) or len(replies) >= self.reply_limit
+        else:
+            out["reply_closed"] = row["status"] != "queued"
         expired_after = out.pop("expired_after")
         out["acknowledged"] = bool(out["acknowledged"])
         if not history:
@@ -501,7 +584,9 @@ class Bridge:
 
         @mcp.tool()
         async def get_grokbot_reply(request_id: str, wait_seconds: int = 15) -> dict[str, object]:
-            """Check a request for a reply."""
+            """Read ordered replies. Poll after progress until the answer arrives or reply_closed is true.
+            wait_seconds waits only for the first reply.
+            """
             return await self.result(account, request_id, wait_seconds)
 
         @mcp.tool()
@@ -522,6 +607,11 @@ class Bridge:
     def app(self):
         apps = {name: self.server(name).streamable_http_app() for name in self.tokens}
 
+        async def cleanup_replies():
+            while True:
+                self.db.execute("DELETE FROM replies WHERE expires_at<=?", (time.time(),))
+                await asyncio.sleep(60)
+
         @asynccontextmanager
         async def lifespan(app):
             try:
@@ -530,7 +620,12 @@ class Bridge:
                         await stack.enter_async_context(
                             child.router.lifespan_context(child)
                         )
-                    yield
+                    async with asyncio.TaskGroup() as tasks:
+                        cleanup = tasks.create_task(cleanup_replies())
+                        try:
+                            yield
+                        finally:
+                            cleanup.cancel()
             finally:
                 self.db.close()
 
@@ -621,6 +716,7 @@ def from_env(env):
     bridge = Bridge(
         env["GROKBOT_BRIDGE_CONFIG"],
         Path(env.get("GROKBOT_BRIDGE_DB") or "messages.sqlite3"),
+        env=env,
         ack_timeout_seconds=env.get(ACK_TIMEOUT_ENV, 120),
         reply_token=secret_value(env, REPLY_TOKEN_ENV),
         public=env.get(PUBLIC_URL_ENV) or f"http://127.0.0.1:{port}",

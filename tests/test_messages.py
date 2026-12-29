@@ -324,7 +324,7 @@ def test_flow(client, caplog):
     assert reply(path, reply=" ") == 400
     assert reply(path, reply="x" * 66000) == 413
     assert reply(path) == 200
-    assert reply(path) == 409
+    assert reply(path) == 200
     got = call(c, h, "get_grokbot_reply", request_id=rid)
     assert got["status"] == "replied"
     history = call(c, h, "list_grokbot_messages")
@@ -672,3 +672,114 @@ def test_default_target(client, key):
     client.bridge.targets["another"] = dict(client.bridge.targets[expected])
     assert call(client, h, target_bot=None, bad=True) == "invalid request"
     assert client.sent.empty()
+
+
+def test_followup_delivery(client, caplog):
+    h = session(client)
+    rid = call(client, h)["request_id"]
+    path = "/api/reply/" + rid
+
+    def post(text, **extra):
+        return client.post(path, headers=auth(R), json={"reply": text, **extra})
+
+    def read():
+        return call(client, h, "get_grokbot_reply", request_id=rid)
+
+    assert post("working on it").status_code == 200
+    assert read()["reply"] == "working on it"
+    assert post("answer ready", final=True).status_code == 200
+    assert post("answer ready", final=True).status_code == 200
+    assert post("working on it").status_code == 200
+    result = read()
+    assert result["reply"] == "answer ready"
+    assert result["replies"] == [
+        {"sequence": 1, "status": "replied", "reply": "working on it"},
+        {"sequence": 2, "status": "replied", "reply": "answer ready"},
+    ]
+    assert call(client, h, "list_grokbot_messages")["messages"][0]["replies"] == result["replies"]
+    closed = post("more")
+    assert closed.status_code == 409 and closed.json()["error"] == "reply_closed"
+    assert "answer ready" not in caplog.text
+
+
+def test_reply_bounds(monkeypatch, request):
+    monkeypatch.setenv("GROKBOT_REPLY_LIMIT", "2")
+    monkeypatch.setenv("GROKBOT_REPLY_WINDOW_SECONDS", "60")
+    client = request.getfixturevalue("client")
+    h = session(client)
+    rid = call(client, h)["request_id"]
+
+    def post(text, **extra):
+        return client.post("/api/reply/" + rid, headers=auth(R), json={"reply": text, **extra})
+
+    assert post("bad", final="false").status_code == 400
+    assert post("x" * 32769).status_code == 400
+    assert post("one").status_code == 200
+    assert post("one").status_code == 200
+    assert post("two").status_code == 200
+    assert post("two").status_code == 200
+    limited = post("three")
+    assert limited.status_code == 409 and limited.json()["error"] == "reply_limit"
+    assert call(client, h, "get_grokbot_reply", request_id=rid)["reply_closed"]
+
+    rid = call(client, h)["request_id"]
+    client.bridge.db.execute("UPDATE requests SET created_at=created_at-59 WHERE request_id=?", (rid,))
+    assert post("progress").status_code == 200
+    client.bridge.db.execute("UPDATE replies SET expires_at=expires_at-2 WHERE request_id=?", (rid,))
+    expired = post("late")
+    assert expired.status_code == 409 and expired.json()["error"] == "reply_closed"
+    result = call(client, h, "get_grokbot_reply", request_id=rid)
+    assert result["reply_closed"] and result["replies"] == []
+    assert result["reply"] == "progress"
+
+
+@pytest.mark.parametrize("progress", [True, False])
+def test_callback_matching_ack_timeout(client, config, progress):
+    h = session(client)
+    rid = call(client, h)["request_id"]
+    error = "Target bot did not acknowledge this message within 120s — treat as NOT received."
+    replies = []
+    if progress:
+        replies.append(dict(sequence=1, status="replied", reply="working"))
+    replies.append(dict(sequence=len(replies) + 1, status="error", reply=error))
+    for item in replies:
+        response = client.post("/api/reply/" + rid, headers=auth(R),
+                               json=dict(status=item["status"], reply=item["reply"]))
+        assert response.status_code == 200
+    poll = dict(request_id=rid, wait_seconds=0)
+    result = call(client, h, "get_grokbot_reply", **poll)
+    assert result["replies"] == replies
+    assert result["error"] == error
+    client.bridge.db.execute("UPDATE replies SET expires_at=0")
+    with TestClient(config[1]().app(), base_url=str(client.base_url)) as restarted:
+        result = call(restarted, session(restarted), "get_grokbot_reply", **poll)
+        assert result["replies"] == [] and result["error"] == error
+        assert result["reply_closed"]
+
+
+def test_bridge_timeout_survives_restart_and_expiry(client, config):
+    h = session(client)
+    rid = call(client, h)["request_id"]
+    poll = dict(request_id=rid, wait_seconds=0)
+    client.bridge.db.execute("UPDATE requests SET created_at=created_at-121")
+    error = "Target bot did not acknowledge this message within 120s — treat as NOT received."
+    assert call(client, h, "get_grokbot_reply", bad=True, **poll) == error
+    late = client.post("/api/reply/" + rid, headers=auth(R), json={"reply": "late"})
+    assert late.status_code == 409 and late.json()["error"] == "reply_closed"
+    client.bridge.db.execute("UPDATE requests SET created_at=0")
+    with TestClient(config[1](ack_timeout_seconds=7).app(), base_url=str(client.base_url)) as restarted:
+        assert call(restarted, session(restarted), "get_grokbot_reply", bad=True, **poll) == error
+
+
+def test_legacy_timeout(config):
+    bridge = config[1]()
+    with bridge.db as db:
+        db.execute("ALTER TABLE requests DROP COLUMN expired_after")
+        db.execute("""INSERT INTO requests(request_id, thread_id, source_account, status, reply)
+                      VALUES ('old', 'thread', ?, 'error', ?)""", (P, Bridge.timeout_message(12)))
+    db.close()
+    bridge = config[1]()
+    try:
+        assert bridge.db.execute("SELECT expired_after FROM requests").fetchone()[0] == 12
+    finally:
+        bridge.db.close()
