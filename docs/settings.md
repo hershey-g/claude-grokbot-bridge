@@ -86,6 +86,10 @@ for that account. If several bots are available, choose one explicitly using
 Claude Code and Codex get `list_grokbot_targets`, `send_to_grokbot`, `get_grokbot_reply` and `list_grokbot_messages`.
 A message or reply can be up to 32,768 bytes. Each key allows 60 requests a minute in this direction.
 
+**Existing clients** should update even single-answer callbacks.
+Send `final: true` on your last reply. Replies without it count as progress
+and the request stays open until it expires.
+
 Only a reply from the target bot sets `acknowledged` to `true`. For a queued message, poll
 `get_grokbot_reply` with its `request_id`. Webhook failures raise a tool error immediately.
 Set `GROKBOT_ACK_TIMEOUT_SECONDS` to a positive finite number of seconds (default 120).

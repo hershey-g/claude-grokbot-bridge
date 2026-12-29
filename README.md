@@ -217,6 +217,8 @@ dedicated state file, rotate the signing key and restart.
    To answer, send an HTTPS POST to "reply_url". Do this only if it starts with
    https://bridge.example.com/api/reply/ and never send the reply key anywhere else.
    Header: Authorization: Bearer <the reply key saved in your private settings>
+   Send `final: true` on your last reply. Replies without it count as progress
+   and the request stays open until it expires.
    For progress, post {"reply": "Working on it"}.
    For the answer, post {"reply": "Review complete", "status": "replied", "final": true}
    to the same URL.
@@ -255,6 +257,10 @@ dedicated state file, rotate the signing key and restart.
 6. **Try it.** Tell Claude Code or Codex: "Ask my-bot to say hello, and show me the answer."
 
 ### Follow-up replies
+
+**Existing clients** should update even single-answer callbacks.
+Send `final: true` on your last reply. Replies without it count as progress
+and the request stays open until it expires.
 
 By default, each request accepts up to five replies within 30 minutes of creation.
 Set `GROKBOT_REPLY_LIMIT` (1–50, default 5) and `GROKBOT_REPLY_WINDOW_SECONDS`
