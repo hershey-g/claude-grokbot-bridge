@@ -303,12 +303,11 @@ class Doctor:
             self.note("no public address is saved, so bots can receive messages but cannot answer (docs/https.md)")
 
     def test_message(self, session: "McpSession", bot: str) -> None:
-        from .reverse import REPLY_GUIDANCE
-
         print(f"  ...sending one test message to {bot} and waiting up to 25 seconds")
         result = session.call("send_to_grokbot", target_bot=bot, wait_seconds=25,
                               message="Test from the bridge's doctor command. Please reply with the word: received. "
-                              + REPLY_GUIDANCE)
+                              "Send `final: true` on your last reply. Replies without it count as progress "
+                              "and the request stays open until it expires.")
         if result["status"] == "replied":
             self.ok(f"{bot} received the message and answered")
         elif result["status"] == "queued":
