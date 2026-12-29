@@ -293,3 +293,21 @@ def test_bad_settings(tmp_path, key, value):
     env["SESSION_BRIDGE_PROJECT_CONTEXT_" + key] = value
     with pytest.raises(ValueError):
         pc.Settings.from_env(env)
+
+
+@pytest.mark.parametrize("marker", ["2. Planning", "0) Planning", "*", "+ ", "1. "])
+def test_paragraph_continuation_is_not_list_parent(tmp_path, marker):
+    text = f"Summary\n{marker}\n\n    print(42)"
+    with pytest.raises(ValueError, match="indented code"):
+        write(tmp_path, PROJECTS[0], text)
+
+
+@pytest.mark.parametrize("prefix", ["", "Summary\n\n", "# Heading\n", "1. First\n"])
+def test_ordered_list_parent(tmp_path, prefix):
+    write(tmp_path, PROJECTS[0], prefix + "2. Planning\n\n    Next step")
+
+
+@pytest.mark.parametrize("hidden", ["\ufe0f", "\u034f", "\u115f", "\u180b", "\u3164", "\uffa0", "\U000e0100"])
+def test_hidden_phone(tmp_path, hidden):
+    with pytest.raises(ValueError, match="not allowed"):
+        write(tmp_path, PROJECTS[0], f"Call 21255{hidden}51234")
