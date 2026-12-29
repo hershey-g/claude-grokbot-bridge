@@ -103,15 +103,17 @@ def _check_blocks(lines: list[str]) -> None:
             or (marker[1] is not None and int(marker[1]) != 1)
         ):
             marker = None
-        boundary = THEMATIC_BREAK.fullmatch(content) or re.match(r"#{1,6}(?: |$)", content)
+        boundary = THEMATIC_BREAK.fullmatch(content)
         if paragraph and re.fullmatch(r"=+|-+", content):
             boundary = True
-        paragraph = not boundary
         if marker and indent - parent < 4 and not boundary:
             content_columns.append(indent + marker.end())
             line = content
+            content = content[marker.end() :]
         else:
             line = line[parent:]
+        # A quote or ATX heading leaves no open paragraph in its parent.
+        paragraph = not boundary and not re.match(r">|#{1,6}(?: |$)", content)
         # Check each nesting level so stripping a list marker cannot hide a change.
         while True:
             if re.match(r" {4}| {0,3}\t", line):

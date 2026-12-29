@@ -240,6 +240,9 @@ def test_people_at_limits(tmp_path):
         "- Planning\n    Review drafts",
         "-    Planning\n\n      - Drafts",
         "- Planning\n  + Drafts",
+        "> Quote\n2. Planning\n\n    Next step",
+        "- # Heading\n  2. Planning\n\n      Next step",
+        "- Heading\n  ===\n  2. Planning\n\n      Next step",
     ],
 )
 def test_nested_lists(tmp_path, text):
