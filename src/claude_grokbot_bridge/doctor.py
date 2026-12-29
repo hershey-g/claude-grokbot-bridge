@@ -289,7 +289,7 @@ class Doctor:
             self.bad(f"there is no bot named {send_test!r}", "use one of the names listed above")
         # An unknown request id proves the reply path and its key without touching any message.
         reply_key = secret_value(env, "GROKBOT_BRIDGE_REPLY_TOKEN")
-        path, body = "/api/reply/doctor-check", {"reply": "check"}
+        path, body = "/api/reply/doctor-check", {"reply": "check", "final": True}
         refused = http("POST", base + path, body=body)[0]
         accepted = http("POST", base + path, reply_key, body)[0]
         if refused in REFUSED and accepted == 404:
@@ -303,9 +303,12 @@ class Doctor:
             self.note("no public address is saved, so bots can receive messages but cannot answer (docs/https.md)")
 
     def test_message(self, session: "McpSession", bot: str) -> None:
+        from .reverse import REPLY_GUIDANCE
+
         print(f"  ...sending one test message to {bot} and waiting up to 25 seconds")
         result = session.call("send_to_grokbot", target_bot=bot, wait_seconds=25,
-                              message="Test from the bridge's doctor command. Please reply with the word: received.")
+                              message="Test from the bridge's doctor command. Please reply with the word: received. "
+                              + REPLY_GUIDANCE)
         if result["status"] == "replied":
             self.ok(f"{bot} received the message and answered")
         elif result["status"] == "queued":

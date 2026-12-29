@@ -502,7 +502,7 @@ class Bot(BaseHTTPRequestHandler):
         if good:
             data = json.loads(body)
             self.server.received.append(data)
-            httpx.post(data["reply_url"], json={"reply": "received"},
+            httpx.post(data["reply_url"], json={"reply": "received", "final": True},
                        headers={"Authorization": f"Bearer {self.server.reply_key}"})
 
     def log_message(self, *args):
@@ -527,6 +527,7 @@ def test_round_trip_through_a_mock_bot(home):
         result = home.run("doctor", "--send-test", "my-bot")
         assert result.returncode == 0 and "my-bot received the message and answered" in result.stdout, result.stdout
         message, = server.received
+        assert "Send `final: true` on your last reply." in message["message"]
         assert message["source_account"] == "claude" and "untrusted" in message["policy_notice"]
     finally:
         server.shutdown()

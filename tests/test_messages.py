@@ -197,6 +197,13 @@ def test_guidance_reaches_claude(client, account):
     assert set(tools) == {
         "list_grokbot_targets", "send_to_grokbot", "get_grokbot_reply", "list_grokbot_messages"}
     assert INSTRUCTIONS in tools["send_to_grokbot"]["description"]
+    guidance = (
+        "Send `final: true` on your last reply. Replies without it count as progress "
+        "and the request stays open until it expires."
+    )
+    assert guidance in POLICY
+    for name in ("send_to_grokbot", "get_grokbot_reply"):
+        assert guidance in " ".join(tools[name]["description"].split())
 
 
 def test_isolation(client):
