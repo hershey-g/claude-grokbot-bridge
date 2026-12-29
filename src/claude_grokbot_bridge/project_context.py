@@ -53,7 +53,9 @@ PHONE = re.compile(
 )
 PERSON = re.compile(r"- ([^()]{1,60}) \(([^\W\d_][\w &.,/'-]{0,39})\)")
 LINK = re.compile(r"<!--|\[|<a\b|\b(?:[a-z][\w+.-]*://|www\.|[\w-]+\.[a-z]{2,}\b)", re.I)
-LIST_MARKER = re.compile(r"(?:[-*+]|[0-9]{1,9}[.)]) ")
+# Consume 1–4 padding spaces. With 5 or more, leave all but one for the code check.
+LIST_MARKER = re.compile(r"(?:[-*+]|[0-9]{1,9}[.)]) (?: {0,3}(?! ))?")
+THEMATIC_BREAK = re.compile(r"(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,}")
 PREFIX = re.compile(rf" {{0,3}}(?:> ?|{LIST_MARKER.pattern})")
 
 
@@ -71,7 +73,8 @@ def _valid_person(line: str) -> bool:
 
 
 def _check_blocks(lines: list[str]) -> None:
-    minus = plus = False
+    minus: set[int] = set()
+    plus: set[int] = set()
     content_columns: list[int] = []
     for line in lines:
         if not line:
@@ -82,8 +85,9 @@ def _check_blocks(lines: list[str]) -> None:
         while content_columns and indent < content_columns[-1]:
             content_columns.pop()
         parent = content_columns[-1] if content_columns else 0
+        depth = len(content_columns)
         marker = LIST_MARKER.match(content)
-        if marker and indent - parent < 4:
+        if marker and indent - parent < 4 and not THEMATIC_BREAK.fullmatch(content):
             content_columns.append(indent + marker.end())
             line = content
         else:
@@ -94,15 +98,19 @@ def _check_blocks(lines: list[str]) -> None:
                 raise ValueError("indented code blocks are not allowed")
             if PATCH.match(line):
                 raise ValueError("diffs and patches are not allowed")
-            minus |= bool(re.match(r" *-(?!-).", line))
-            plus |= bool(re.match(r" *\+(?!\+).", line))
+            if re.match(r" *-(?!-).", line):
+                minus.add(depth)
+            if re.match(r" *\+(?!\+).", line):
+                plus.add(depth)
             prefix = PREFIX.match(line)
             if not prefix:
                 break
+            if ">" not in prefix.group():
+                depth += 1
             line = line[prefix.end() :]
         if "```" in line or "~~~" in line:
             raise ValueError("code fences are not allowed")
-    if minus and plus:
+    if minus & plus:
         raise ValueError("diffs and patches are not allowed")
 
 

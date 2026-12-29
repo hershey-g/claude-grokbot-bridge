@@ -238,6 +238,8 @@ def test_people_at_limits(tmp_path):
         "* Planning\n  * Drafts\n    * Review\n      * Publish",
         "+ Planning\n    1. Drafts\n        1) Review\n            + Publish",
         "- Planning\n    Review drafts",
+        "-    Planning\n\n      - Drafts",
+        "- Planning\n  + Drafts",
     ],
 )
 def test_nested_lists(tmp_path, text):
@@ -251,6 +253,7 @@ def test_nested_lists(tmp_path, text):
         "Summary\n\n    print(42)",
         "Summary\n\n\tprint(42)",
         "Summary\n    - No parent",
+        "- - -\n\n    print(42)",
         "- Planning\n\n      print(42)",
         "- Planning\n\n      - print(42)",
         "- Planning\n\n\t  * print(42)",
