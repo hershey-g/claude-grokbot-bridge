@@ -145,6 +145,43 @@ Copy the line it prints into the field that asks for it, then run `clear`. Never
 Typing works only for a session that is open in tmux. Start it like this, so the bridge can be sure which
 session is which: `tmux new -s work`, then `claude --resume SESSION-ID` or `codex resume SESSION-ID`.
 
+## Optional project summaries
+
+Set these variables in the server environment or `local.env` and restart the
+bridge. Without a directory the bridge omits `update_project_context` from
+the tool list. Enabling it gives authenticated MCP clients write access to
+the listed summaries even when session typing is disabled.
+
+```dotenv
+SESSION_BRIDGE_PROJECT_CONTEXT_DIR=/path/to/summaries
+SESSION_BRIDGE_PROJECT_CONTEXT_PROJECTS=example-a,example-b
+SESSION_BRIDGE_PROJECT_CONTEXT_RESTRICTED=example-b
+SESSION_BRIDGE_PROJECT_CONTEXT_TIMEZONE=UTC
+```
+
+Create a dedicated writable directory first. Limit access to trusted users
+because files have mode `0664`. Supply a nonempty comma-separated allowlist
+of lowercase letters and digits with optional internal hyphens. Restricted
+projects must be a subset and default to none. The time zone defaults to
+UTC and accepts IANA names such as `Europe/Paris`.
+
+`update_project_context(project, markdown)` atomically replaces
+`<project>.md`, refuses symlink targets and returns the project and byte count.
+The 4096-byte UTF-8 limit includes the generated `Updated:` line, which
+replaces any previous timestamp. Nested lists are fine. Omit fenced or
+indented code, patches, repository links, email addresses and phone numbers.
+
+For a restricted project, provide one description line of up to 200 characters
+without links, followed by a People heading and 1–20 entries. Each name can
+have up to 60 characters and each role up to 40.
+
+```markdown
+Coordinate the spring workshop.
+
+People:
+- Jo Smith (lead)
+```
+
 ## Optional OAuth for ChatGPT
 
 Keep the existing static bearer configured. OAuth gives approved clients the

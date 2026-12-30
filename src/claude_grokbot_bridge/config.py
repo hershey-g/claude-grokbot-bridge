@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from .federation import Peer
 
 from .exclude import Blocklist, BlocklistError, normalize_repos, path_excluded, repo_is_excluded, set_blocklist
+from .project_context import Settings as ContextSettings
 from .keys import KeyProblem, require_strong
 
 log = logging.getLogger("claude-grokbot-bridge")
@@ -257,6 +258,8 @@ class Config:
 
     oauth: OAuthSettings | None = field(default_factory=lambda: oauth_settings(os.environ), repr=False)
 
+    project_context: ContextSettings | None = None
+
     def __post_init__(self) -> None:
         if self.oauth:
             values = [self.token, self.oauth.key, self.oauth.owner]
@@ -323,7 +326,12 @@ class Config:
         if enable_send and not send_token:
             log.warning("SESSION_BRIDGE_ENABLE_SEND=1 but %s is unset: send_message stays off", SEND_TOKEN_ENV)
         cf_team, cf_aud = cf_access(env)
+        try:
+            context = ContextSettings.from_env(env)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
         cfg = cls(
+            project_context=context,
             token=token,
             host=host,
             port=port,

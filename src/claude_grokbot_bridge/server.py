@@ -35,7 +35,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import sessions as S
-from . import mac_terminal, tmux, oauth
+from . import mac_terminal, tmux, oauth, project_context
 from .cloud import SAFE_ERRORS, TOOLS as CLOUD_TOOLS, Service, safe_result
 from .config import SESSIONS_FILE, Config, ConfigError, settings, valid_label
 from .exclude import cwd_allowed, is_excluded, path_excluded, session_excluded
@@ -433,6 +433,17 @@ def build_mcp(cfg: Config, limiter: Limiter | None = None) -> FastMCP:
                 and not path_excluded(*(row.get(k) for k in (
                     "id", "host", "login", "repo", "cwd", "name", "title", "tmux_target")))
                 and redact(row["qualified_id"], credentials) == row["qualified_id"])
+
+    if context := cfg.project_context:
+        @mcp.tool()
+        async def update_project_context(project: str, markdown: str) -> dict[str, Any]:
+            """Replace an allowed project's plain-language summary (4096 bytes including timestamp).
+            No code blocks, patches, repository links, emails or phones.
+            Restricted projects require one description line, People: and - Name (role) bullets.
+            """
+            size = await asyncio.to_thread(project_context.write, context, project, markdown)
+            log.info("project=%s bytes=%d", project, size)
+            return {"project": project, "bytes": size}
 
     @mcp.tool()
     def list_sessions(status: str | None = None, max_age_days: float | None = None,
