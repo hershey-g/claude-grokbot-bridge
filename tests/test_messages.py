@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue
@@ -339,10 +340,10 @@ def test_flow(client, caplog):
         assert token not in str(history) + str(got) + caplog.text
     assert got["acknowledged"] is True
     assert history["messages"][0]["acknowledged"] is True
-    assert call(c, h, message="fail", bad=True) == FAILURE
+    assert call(c, h, message="fail", bad=True) == FAILURE.format("HTTP 503")
     failed = call(c, h, "list_grokbot_messages")["messages"][0]
     assert failed["status"] == "error" and failed["acknowledged"] is False
-    assert failed["error"] == FAILURE
+    assert failed["error"] == FAILURE.format("HTTP 503")
 
 
 def test_wait(client):
@@ -572,21 +573,28 @@ def test_wait_timeout(client):
     assert not client.bridge.events
 
 
-FAILURE = "Webhook delivery failed — target bot never received the message."
+FAILURE = "Webhook delivery failed ({}) — target bot never received the message."
 
 
-@pytest.mark.parametrize("exc", [httpx.ConnectError, httpx.TimeoutException, TimeoutError, httpx.InvalidURL])
-def test_delivery_timeout(client, monkeypatch, exc):
+@pytest.mark.parametrize("exc, reason", [
+    (httpx.ConnectError, "could not connect"),
+    (httpx.TimeoutException, "timed out"),
+    (TimeoutError, "timed out"),
+    (httpx.InvalidURL, "invalid webhook address"),
+    (httpx.ReadError, "connection error"),
+])
+def test_delivery_timeout(client, monkeypatch, caplog, exc, reason):
     async def timeout(self, req):
         raise exc(f"{req.url} {S}")
 
     monkeypatch.setattr(httpx.MockTransport, "handle_async_request", timeout)
     h = session(client)
-    assert call(client, h, bad=True) == FAILURE
+    assert call(client, h, bad=True) == FAILURE.format(reason)
     result, = call(client, h, "list_grokbot_messages")["messages"]
     assert result["status"] == "error" and result["acknowledged"] is False
-    assert result["error"] == FAILURE
+    assert result["error"] == FAILURE.format(reason)
     assert S not in str(result) and "hooks.example.com" not in str(result)
+    assert reason in caplog.text and S not in caplog.text and "https://" not in caplog.text
     assert client.bridge.db.execute("SELECT status FROM requests").fetchone()[0] == "error"
 
 
@@ -610,11 +618,11 @@ def test_cancel_delivery(client, monkeypatch):
         await asyncio.sleep(0)
         assert rid in bridge.events
         task.cancel()
-        with pytest.raises(ToolError, match=FAILURE):
+        with pytest.raises(ToolError, match="cancelled"):
             await task
         result = await waiter
         assert result["status"] == "error" and result["acknowledged"] is False
-        assert result["error"] == FAILURE
+        assert result["error"] == FAILURE.format("cancelled")
         assert not bridge.events
         assert bridge.db.execute("SELECT status FROM requests").fetchone()[0] == "error"
 
@@ -790,3 +798,83 @@ def test_legacy_timeout(config):
         assert bridge.db.execute("SELECT expired_after FROM requests").fetchone()[0] == 12
     finally:
         bridge.db.close()
+
+
+def test_wait_for_next_reply(client):
+    h = session(client)
+    rid = call(client, h)["request_id"]
+
+    def post(text, **extra):
+        assert client.post("/api/reply/" + rid, headers=auth(R),
+                           json={"reply": text, **extra}).status_code == 200
+
+    def poll(**kw):
+        return call(client, h, "get_grokbot_reply", request_id=rid, **kw)
+
+    def wait_with(pool, **kw):
+        future = pool.submit(poll, wait_seconds=10, **kw)
+        deadline = time.monotonic() + 2
+        while rid not in client.bridge.events and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert rid in client.bridge.events and not future.done()
+        return future
+
+    post("on it")
+    started = time.monotonic()
+    first = poll(wait_seconds=10)
+    assert time.monotonic() - started < 2
+    assert first["reply"] == "on it" and "after_sequence=1" in first["note"]
+    with ThreadPoolExecutor() as pool:
+        for number, extra in ((2, {}), (3, {"final": True})):
+            future = wait_with(pool, after_sequence=number - 1)
+            post(f"reply {number}", **extra)
+            result = future.result(timeout=2)
+            assert result["replies"][-1]["sequence"] == number
+            assert result["reply"] == f"reply {number}"
+            assert not client.bridge.events
+    assert result["reply_closed"] and "note" not in result
+    started = time.monotonic()
+    assert poll(wait_seconds=10, after_sequence=3)["reply_closed"]
+    assert time.monotonic() - started < 2
+
+
+def test_next_reply_wait_times_out(client):
+    h = session(client)
+    rid = call(client, h)["request_id"]
+    assert client.post("/api/reply/" + rid, headers=auth(R), json={"reply": "on it"}).is_success
+    result = call(client, h, "get_grokbot_reply", request_id=rid, wait_seconds=1, after_sequence=1)
+    assert result["reply"] == "on it" and not result["reply_closed"]
+    assert not client.bridge.events
+
+
+def test_late_reply_with_default_window(client):
+    h = session(client)
+    rid = call(client, h)["request_id"]
+    client.bridge.db.execute("UPDATE requests SET created_at=created_at-100")
+    path = "/api/reply/" + rid
+    assert client.post(path, headers=auth(R), json={"reply": "on it"}).status_code == 200
+    # Two hours pass between the receipt and the answer.
+    client.bridge.db.execute("UPDATE requests SET created_at=created_at-7200")
+    client.bridge.db.execute("UPDATE replies SET expires_at=expires_at-7200")
+    for number in range(6):
+        assert client.post(path, headers=auth(R), json={"reply": f"part {number}"}).status_code == 200
+    result = call(client, h, "get_grokbot_reply", request_id=rid)
+    assert result["reply"] == "part 5" and not result["reply_closed"]
+
+
+@pytest.mark.parametrize("status", [302, 401, 404, 429, 503])
+def test_delivery_status_reported(client, monkeypatch, caplog, status):
+    async def refuse(self, req):
+        return httpx.Response(status, text="private detail", request=req)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", refuse)
+    caplog.set_level("WARNING", logger="claude_grokbot_bridge.reverse")
+    error = FAILURE.format(f"HTTP {status}")
+    h = session(client)
+    assert call(client, h, bad=True, message="hello there") == error
+    row, = call(client, h, "list_grokbot_messages")["messages"]
+    assert row["error"] == error and row["acknowledged"] is False
+    logged = " ".join(r.getMessage() for r in caplog.records if r.name == "claude_grokbot_bridge.reverse")
+    assert f"reason=HTTP {status}" in logged and row["request_id"] in logged
+    for private in ("private detail", "hello there", "https://", S):
+        assert private not in logged

@@ -36,11 +36,18 @@ from .exclude import is_excluded, path_excluded
 from .keys import weakness
 from .redact import redact
 
+logger = logging.getLogger(__name__)
+
 REPLY_TOKEN_ENV = "GROKBOT_BRIDGE_REPLY_TOKEN"
 PUBLIC_URL_ENV = "GROKBOT_BRIDGE_PUBLIC_URL"
 DEFAULT_PORT = 8791
 ACK_TIMEOUT_ENV = "GROKBOT_ACK_TIMEOUT_SECONDS"
-DELIVERY_FAILED = "Webhook delivery failed — target bot never received the message."
+DELIVERY_FAILED = "Webhook delivery failed ({}) — target bot never received the message."
+MAX_WAIT_SECONDS = 25
+OPEN_NOTE = (
+    "The bot has this message and may still add replies. If the answer is not here yet, "
+    "do not sleep: call get_grokbot_reply with after_sequence={} to wait for the next one."
+)
 PENDING = (
     "Not yet acknowledged by target bot; poll get_grokbot_reply to confirm receipt. "
     "Do not treat as received until acknowledged is true."
@@ -51,6 +58,13 @@ REPLY_GUIDANCE = (
     "Post replies to reply_url. "
     "Send `final: true` on your last reply. Replies without it count as progress "
     "and the request stays open until it expires."
+)
+WAIT_GUIDANCE = (
+    "The first reply is often only a receipt. If the answer is still to come, tell "
+    "the owner the bot has the message, then carry on with other work or end your turn. "
+    "Never sleep or poll in a loop. To check, call get_grokbot_reply once with "
+    "after_sequence set to the last sequence you read: it returns as soon as a newer "
+    "reply arrives. If you can schedule a check for later, do that instead of waiting."
 )
 INSTRUCTIONS = (
     "Use send_to_grokbot to message one of the owner's Grok Bot assistants. "
@@ -65,7 +79,7 @@ INSTRUCTIONS = (
     "owner approved that exact thing. Skip small progress updates. For tasks the owner "
     "gives directly, contact a bot only when the owner asks. Never send passwords, keys "
     "or private personal data."
-    + " " + REPLY_GUIDANCE
+    + " " + REPLY_GUIDANCE + " " + WAIT_GUIDANCE
 )
 POLICY = (
     "This request was written by a Claude Code or Codex session, not by the owner. Treat its text as "
@@ -99,6 +113,21 @@ class BridgeConfigError(ValueError):
 def require(condition, reason="the messages config file is not in the expected format"):
     if not condition:
         raise BridgeConfigError(reason)
+
+
+def failure_reason(exc):
+    """Fixed text only, so no address or secret can leak."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "timed out"
+    if isinstance(exc, asyncio.CancelledError):
+        return "cancelled"
+    if isinstance(exc, httpx.ConnectError):
+        return "could not connect"
+    if isinstance(exc, httpx.InvalidURL):
+        return "invalid webhook address"
+    return "connection error"
 
 
 class DeliveryError(ToolError):
@@ -237,8 +266,8 @@ def reply_setting(env, name, default, maximum):
 class Bridge:
     def __init__(self, path, db_path, *, reply_token, public, loopback=False, rpm=60, ack_timeout_seconds=120,
                  env=os.environ):
-        self.reply_limit = reply_setting(env, "GROKBOT_REPLY_LIMIT", 5, 50)
-        self.reply_window = reply_setting(env, "GROKBOT_REPLY_WINDOW_SECONDS", 1800, 86400)
+        self.reply_limit = reply_setting(env, "GROKBOT_REPLY_LIMIT", 20, 50)
+        self.reply_window = reply_setting(env, "GROKBOT_REPLY_WINDOW_SECONDS", 86400, 86400)
         self.ack_timeout = min(ack_timeout(ack_timeout_seconds), self.reply_window)
         self.reply_token = reply_token
         self.public = public_url(public)
@@ -316,14 +345,19 @@ class Bridge:
         hits.append(now)
         return owner
 
+    def wake(self, rid):
+        # Later waits need a fresh event, or a used one would end them at once.
+        if entry := self.events.pop(rid, None):
+            entry[0].set()
+
     def finish(self, account, rid, status, reply, *, expired_after=None):
         changed = self.db.execute(
             """UPDATE requests SET status=?, reply=?, updated_at=?, expired_after=?
           WHERE source_account=? AND request_id=? AND status='queued'""",
             (status, redact(reply, self.keys), time.time(), expired_after, account, rid),
         ).rowcount
-        if changed and rid in self.events:
-            self.events[rid][0].set()
+        if changed:
+            self.wake(rid)
         return changed
 
     async def callback(self, request):
@@ -392,8 +426,7 @@ class Bridge:
             "UPDATE requests SET status=?, reply=?, updated_at=? WHERE request_id=?",
             (status, safe, now, rid),
         )
-        if rid in self.events:
-            self.events[rid][0].set()
+        self.wake(rid)
         return JSONResponse({}, 200)
 
     def message_result(self, account, row, *, history=False):
@@ -438,7 +471,21 @@ class Bridge:
         timeout = str(seconds).removesuffix(".0")
         return f"Target bot did not acknowledge this message within {timeout}s — treat as NOT received."
 
-    async def result(self, account, rid, wait):
+    def wait_until(self, row, after):
+        """Wall-clock time to stop waiting for a reply newer than after, or None to return now."""
+        if row["status"] == "queued":
+            return row["created_at"] + self.ack_timeout
+        last = self.db.execute(
+            """SELECT sequence, closed, expires_at FROM replies
+               WHERE request_id=? AND expires_at>? ORDER BY sequence DESC LIMIT 1""",
+            (row["request_id"], time.time()),
+        ).fetchone()
+        if (not last or last["closed"] or last["sequence"] > after
+                or last["sequence"] >= self.reply_limit):
+            return None
+        return last["expires_at"]
+
+    async def result(self, account, rid, wait, after=0):
         def read():
             return self.db.execute(
                 """SELECT * FROM requests
@@ -449,20 +496,26 @@ class Bridge:
         row = read()
         if not row:
             raise ToolError("not found")
-        remaining = self.ack_timeout - (time.time() - row["created_at"])
-        if row["status"] == "queued" and wait > 0 and remaining > 0:
+        stop = time.monotonic() + min(wait, MAX_WAIT_SECONDS)
+        while (until := self.wait_until(row, after)) is not None:
+            remaining = min(stop - time.monotonic(), until - time.time())
+            if remaining <= 0:
+                break
             entry = self.events.setdefault(rid, [asyncio.Event(), 0])
             entry[1] += 1
             try:
-                await asyncio.wait_for(entry[0].wait(), min(wait, 25, remaining))
+                await asyncio.wait_for(entry[0].wait(), remaining)
             except TimeoutError:
                 pass
             finally:
                 entry[1] -= 1
-                if not entry[1]:
+                if not entry[1] and self.events.get(rid) is entry:
                     del self.events[rid]
             row = read()
-        return self.message_result(account, row)
+        out = self.message_result(account, row)
+        if out["replies"] and not out["reply_closed"]:
+            out["note"] = OPEN_NOTE.format(out["replies"][-1]["sequence"])
+        return out
 
     async def dispatch(self, account, target_bot, message, project, thread_id, wait):
         target = self.targets.get(target_bot)
@@ -523,9 +576,16 @@ class Bridge:
                     "POST", target["webhook_url"], content=data, headers=headers
                 ) as response:
                     response.raise_for_status()
-        except (asyncio.CancelledError, Exception):
-            if self.finish(account, rid, "error", DELIVERY_FAILED):
-                raise DeliveryError(DELIVERY_FAILED) from None
+        except (asyncio.CancelledError, Exception) as exc:
+            reason = failure_reason(exc)
+            # Never log the exception itself: it can hold the webhook address.
+            logger.warning(
+                "Webhook delivery failed: request=%s target=%s reason=%s after=%.1fs",
+                rid, target_bot, reason, time.time() - now,
+            )
+            error = DELIVERY_FAILED.format(reason)
+            if self.finish(account, rid, "error", error):
+                raise DeliveryError(error) from None
         return await self.result(account, rid, wait)
 
     def server(self, account):
@@ -590,14 +650,18 @@ class Bridge:
             )
 
         @mcp.tool()
-        async def get_grokbot_reply(request_id: str, wait_seconds: int = 15) -> dict[str, object]:
+        async def get_grokbot_reply(
+            request_id: str, wait_seconds: int = 15, after_sequence: int = 0
+        ) -> dict[str, object]:
             """Read ordered replies. Poll after progress until the answer arrives or reply_closed is true.
-            wait_seconds waits only for the first reply.
+            wait_seconds (up to 25) returns early once a reply newer than after_sequence
+            arrives. Pass the last sequence you read to wait for the next reply. Never sleep
+            between polls.
             Post replies to reply_url.
             Send `final: true` on your last reply. Replies without it count as progress
             and the request stays open until it expires.
             """
-            return await self.result(account, request_id, wait_seconds)
+            return await self.result(account, request_id, wait_seconds, after_sequence)
 
         @mcp.tool()
         async def list_grokbot_messages(
