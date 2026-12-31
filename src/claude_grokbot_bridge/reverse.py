@@ -594,7 +594,9 @@ class Bridge:
             "grokbot-messages",
             instructions=INSTRUCTIONS,
             json_response=True,
-            session_idle_timeout=900,
+            # No MCP session to expire: a stored session ID got a 404 after an idle spell or a
+            # restart, which dropped the client's next call. Replies wait in Bridge and SQLite.
+            stateless_http=True,
             transport_security=TransportSecuritySettings(
                 enable_dns_rebinding_protection=True,
                 allowed_hosts=["127.0.0.1:*", "localhost:*", address.host,
@@ -755,7 +757,17 @@ class Bridge:
                         return {"type": "http.request", "body": bytes(body)}
                     return await receive()
 
-                await apps[account](scope, replay, send)
+                async def observed(message):
+                    # Clients close with DELETE, which a stateless server always refuses.
+                    if (message["type"] == "http.response.start" and message["status"] >= 400
+                            and scope["method"] != "DELETE"):
+                        logger.warning(
+                            "MCP request refused: method=%s status=%s",
+                            scope["method"], message["status"],
+                        )
+                    await send(message)
+
+                await apps[account](scope, replay, observed)
             else:
                 await routes(scope, receive, send)
 
