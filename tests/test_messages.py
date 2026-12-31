@@ -951,3 +951,17 @@ def test_refused_requests_are_logged_without_details(client, caplog):
     assert f"MCP request refused: method=POST status={bad.status_code}" in caplog.text
     for private in ("private-id", "private body", A):
         assert private not in caplog.text
+
+
+@pytest.mark.parametrize("status", [400, 413, 429])
+def test_early_refusals_are_logged(client, caplog, status):
+    headers, body = auth(A), b"{}"
+    if status == 400:
+        headers["Content-Length"] = "bad"
+    elif status == 413:
+        body = b"x" * (MAX_MCP_BODY_BYTES + 1)
+    else:
+        client.bridge.rpm = 0
+    assert client.post("/mcp", headers=headers, content=body).status_code == status
+    assert f"MCP request refused: method=POST status={status}" in caplog.text
+    assert A not in caplog.text
