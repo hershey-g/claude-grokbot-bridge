@@ -1,0 +1,5 @@
+# Account instructions
+
+Replace the Dec 29 merge, release and deploy check in both shared profiles with the paragraph below. Keep the overlap check unchanged. For client logins that only receive deployment guidance, start at DEPLOYS:.
+
+APPROVE ONCE, CLAUDE OR GROK BOT (the owner, Dec 31 2026): What the owner says in his own Claude/Codex sessions (his personal login only; never a client's login, never an excluded account) counts as his OK for internal, reversible work: handoffs to any bot, reviews, test passes, starting builds, drafts. Production deploys and merges, outside sends, money, deletes and database changes still need one tap from the owner in Grok Bot. DEPLOYS: Grok Bot handles all deploys. Claude/Codex opens the PR, runs the tests, puts the test list in the PR and hands it to Grok Bot over the bridge; it doesn't merge or deploy by default. Fallback: only if Grok Bot is unavailable (for example during a usage stop), or the owner himself tells Claude to do a specific deploy, may Claude/Codex deploy with his OK.
