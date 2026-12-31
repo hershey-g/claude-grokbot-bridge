@@ -299,9 +299,9 @@ dedicated state file, rotate the signing key and restart.
 Send `final: true` on your last reply. Replies without it count as progress
 and the request stays open until it expires.
 
-By default, each request accepts up to five replies within 30 minutes of creation.
-Set `GROKBOT_REPLY_LIMIT` (1–50, default 5) and `GROKBOT_REPLY_WINDOW_SECONDS`
-(1–86400, default 1800) in the bridge environment to change these bounds.
+By default, each request accepts up to 20 replies within 24 hours of creation.
+Set `GROKBOT_REPLY_LIMIT` (1–50, default 20) and `GROKBOT_REPLY_WINDOW_SECONDS`
+(1–86400, default 86400) in the bridge environment to change these bounds.
 The window also caps the initial acknowledgement timeout. Each reply allows
 32 KiB of UTF-8 text in a 64 KiB JSON body.
 
@@ -313,8 +313,10 @@ or delivery failure.
 Send, poll and history results include an ordered `replies` array. Each entry
 contains a one-based `sequence`, `status` and `reply`. After a progress update,
 poll `get_grokbot_reply` with the same `request_id` until the answer arrives
-or `reply_closed` is true. Skip sequences already seen. Only the first reply
-uses `wait_seconds`.
+or `reply_closed` is true. Pass `after_sequence` with the last sequence
+you read: the call returns as soon as a newer reply arrives, or after
+`wait_seconds` (up to 25). Without it, a call returns at once if any reply
+exists. Do not sleep between polls.
 
 After expiry the array is empty. The bridge deletes expired rows at startup
 and every minute while running. The latest redacted `reply` or `error` stays
@@ -334,7 +336,7 @@ in persistent history.
 | `429 too many requests` | Usually a wrong or missing key, many times. Correct it: the right key works at once. Only the wrong key has to wait, up to 15 minutes. If the key is right, there were too many calls: wait a minute |
 | No sessions in the list | The session's folder is not allowed, or it is a separate git project. Add it with `--folder`, and repeat the ones you already have |
 | "no verified live tmux pane" | Open that session inside tmux with `--resume`, on the same login |
-| "Webhook delivery failed" | Check the routine's address and that the routine is on |
+| "Webhook delivery failed (reason)" | The reason is also in the messages service log. `HTTP 401` or `403`: check the webhook secret. `HTTP 404`: check the routine's address and that it is on. `HTTP 429`: too many sends, wait. `HTTP 5xx`, `timed out` or `could not connect`: the bot's side is down or unreachable, try again later |
 | Always `queued`, never a reply | The bot cannot reach your address, or has an old reply key. Run doctor |
 | The address stopped working | Temporary tunnel addresses change at every restart. See [docs/https.md](docs/https.md) |
 | The service will not start | `journalctl --user -u claude-grokbot-sessions -n 30` (or `claude-grokbot-messages`) |
