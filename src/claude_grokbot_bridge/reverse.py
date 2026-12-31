@@ -578,10 +578,10 @@ class Bridge:
                     response.raise_for_status()
         except (asyncio.CancelledError, Exception) as exc:
             reason = failure_reason(exc)
-            # Never log the exception itself: it can hold the webhook address.
+            # Never log the exception or the target ID: either can hold the webhook address.
             logger.warning(
-                "Webhook delivery failed: request=%s target=%s reason=%s after=%.1fs",
-                rid, target_bot, reason, time.time() - now,
+                "Webhook delivery failed: request=%s reason=%s after=%.1fs",
+                rid, reason, time.time() - now,
             )
             error = DELIVERY_FAILED.format(reason)
             if self.finish(account, rid, "error", error):

@@ -5,6 +5,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue
+from types import SimpleNamespace
 from uuid import uuid4
 
 import anyio
@@ -13,6 +14,7 @@ import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 from starlette.testclient import TestClient
 
+from claude_grokbot_bridge import reverse
 from claude_grokbot_bridge.reverse import (
     BLOCKED, HOLDS_KEY, INSTRUCTIONS, MAX_MCP_BODY_BYTES, POLICY, UNKNOWN_THREAD, Bridge, BridgeConfigError,
 )
@@ -838,11 +840,26 @@ def test_wait_for_next_reply(client):
     assert time.monotonic() - started < 2
 
 
-def test_next_reply_wait_times_out(client):
-    h = session(client)
-    rid = call(client, h)["request_id"]
+@pytest.mark.parametrize("asked, waited", [(10, 10), (60, 25)])
+def test_next_reply_wait_times_out(client, monkeypatch, asked, waited):
+    rid = call(client, session(client))["request_id"]
     assert client.post("/api/reply/" + rid, headers=auth(R), json={"reply": "on it"}).is_success
-    result = call(client, h, "get_grokbot_reply", request_id=rid, wait_seconds=1, after_sequence=1)
+    clock, waits = [1000.0], []
+
+    async def wait_for(awaitable, timeout):
+        # Still pending after a turn of the loop, then the deadline passes.
+        task = asyncio.ensure_future(awaitable)
+        await asyncio.sleep(0)
+        assert not task.done() and rid in client.bridge.events
+        task.cancel()
+        waits.append(timeout)
+        clock[0] += timeout
+        raise TimeoutError
+
+    monkeypatch.setattr(reverse, "asyncio", SimpleNamespace(**{**vars(asyncio), "wait_for": wait_for}))
+    monkeypatch.setattr(reverse, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0]))
+    result = client.portal.call(client.bridge.result, P, rid, asked, 1)
+    assert waits == [waited]
     assert result["reply"] == "on it" and not result["reply_closed"]
     assert not client.bridge.events
 
@@ -878,3 +895,12 @@ def test_delivery_status_reported(client, monkeypatch, caplog, status):
     assert f"reason=HTTP {status}" in logged and row["request_id"] in logged
     for private in ("private detail", "hello there", "https://", S):
         assert private not in logged
+
+
+def test_delivery_log_hides_address_used_as_target_id(client, caplog):
+    url = "https://hooks.example.com/private-path"
+    client.bridge.targets[url] = dict(client.bridge.targets["my-bot"], webhook_url=url)
+    h = session(client)
+    assert call(client, h, bad=True, message="fail", target_bot=url) == FAILURE.format("HTTP 503")
+    assert "reason=HTTP 503" in caplog.text
+    assert "hooks.example.com" not in caplog.text and "private-path" not in caplog.text
