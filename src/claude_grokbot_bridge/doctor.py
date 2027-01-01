@@ -321,24 +321,23 @@ class McpSession:
     """The smallest MCP client that can call a tool."""
 
     def __init__(self, url: str, key: str):
-        self.url, self.key, self.headers = url, key, {}
+        self.url, self.key = url, key
 
     def __enter__(self):
-        status, _, headers = http("POST", self.url, self.key, rpc(
+        status, _, _ = http("POST", self.url, self.key, rpc(
             "initialize", protocolVersion="2025-06-18", capabilities={},
             clientInfo={"name": "doctor", "version": "1"}))
-        if status != 200 or not headers.get("Mcp-Session-Id"):
-            raise ValueError("no session")
-        self.headers = {"Mcp-Session-Id": headers["Mcp-Session-Id"]}
-        http("POST", self.url, self.key, rpc("notifications/initialized"), self.headers)
+        if status != 200:
+            raise ValueError("the server refused to connect")
+        http("POST", self.url, self.key, rpc("notifications/initialized"))
         return self
 
     def __exit__(self, *exc):
-        http("DELETE", self.url, self.key, headers=self.headers)
+        pass  # The server keeps no session to close.
 
     def call(self, name: str, **arguments) -> dict:
         _, text, _ = http("POST", self.url, self.key, rpc("tools/call", name=name, arguments=arguments),
-                          self.headers, timeout=45)
+                          timeout=45)
         return tool_result(text)
 
 

@@ -337,6 +337,7 @@ in persistent history.
 | No sessions in the list | The session's folder is not allowed, or it is a separate git project. Add it with `--folder`, and repeat the ones you already have |
 | "no verified live tmux pane" | Open that session inside tmux with `--resume`, on the same login |
 | "Webhook delivery failed (reason)" | The reason is also in the messages service log. `HTTP 401` or `403`: check the webhook secret. `HTTP 404`: check the routine's address and that it is on. `HTTP 429`: too many sends, wait. `HTTP 5xx`, `timed out` or `could not connect`: the bot's side is down or unreachable, try again later |
+| The first call after a break fails, then works | Update: older versions forgot idle clients after 15 minutes. If it still happens, look for "MCP request refused" in the messages service log. No such line means the client or tunnel dropped it |
 | Always `queued`, never a reply | The bot cannot reach your address, or has an old reply key. Run doctor |
 | The address stopped working | Temporary tunnel addresses change at every restart. See [docs/https.md](docs/https.md) |
 | The service will not start | `journalctl --user -u claude-grokbot-sessions -n 30` (or `claude-grokbot-messages`) |

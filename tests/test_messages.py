@@ -159,7 +159,7 @@ def initialize(c, key):
         clientInfo=dict(name="test", version="1"),
     )
     assert res.status_code == 200, res.text
-    h["Mcp-Session-Id"] = res.headers["mcp-session-id"]
+    assert "mcp-session-id" not in res.headers
     return h, res.json()["result"]
 
 
@@ -215,8 +215,9 @@ def test_isolation(client):
     assert len(rpc(c, a, "tools/list").json()["result"]["tools"]) == 4
     assert len(rpc(c, b, "tools/list").json()["result"]["tools"]) == 4
     stolen = {**a, **auth(B)}
-    assert rpc(c, stolen, "tools/list").status_code == 404
-    assert c.delete("/mcp", headers=stolen).status_code == 404
+    # Only the key picks the account. Another account's headers grant nothing.
+    assert rpc(c, stolen, "tools/list").json() == rpc(c, b, "tools/list").json()
+    assert c.delete("/mcp", headers=stolen).status_code == 405
     for h, other, bot in [(a, b, "my-bot"), (b, a, "team-bot")]:
         targets = call(c, h, "list_grokbot_targets")["targets"]
         assert (
@@ -243,7 +244,6 @@ def test_isolation(client):
         ]
     for h in [a, b]:
         assert len(call(c, h, "list_grokbot_messages")["messages"]) == 1
-        assert c.delete("/mcp", headers=h).is_success
 
 
 def test_thread_must_have_been_issued_by_bridge(client):
@@ -476,7 +476,9 @@ def test_authenticated_get(client):
     response = client.portal.call(open_stream)
     assert response["status"] == 200
     assert httpx.Headers(response["headers"])["content-type"].startswith("text/event-stream")
-    assert client.delete("/mcp", headers=headers).is_success
+    # Nothing to close: 405 tells the client the server keeps no session.
+    assert client.delete("/mcp", headers=headers).status_code == 405
+    assert rpc(client, headers, "tools/list").status_code == 200
 
 
 def test_token_compare_digest(client, monkeypatch):
@@ -904,3 +906,62 @@ def test_delivery_log_hides_address_used_as_target_id(client, caplog):
     assert call(client, h, bad=True, message="fail", target_bot=url) == FAILURE.format("HTTP 503")
     assert "reason=HTTP 503" in caplog.text
     assert "hooks.example.com" not in caplog.text and "private-path" not in caplog.text
+
+
+def test_calls_survive_idle_and_restart(client, config):
+    # Clients connected before this change still send an ID the server no longer knows.
+    h = {**session(client), "Mcp-Session-Id": "0" * 32}
+    rid = call(client, h)["request_id"]
+    assert client.post("/api/reply/" + rid, headers=auth(R), json={"reply": "on it"}).is_success
+    with TestClient(config[1]().app(), base_url=str(client.base_url)) as restarted:
+        # No new initialize: the first call after a restart must work.
+        assert rpc(restarted, h, "tools/list").status_code == 200
+        result = call(restarted, h, "get_grokbot_reply", request_id=rid, wait_seconds=0)
+        assert result["reply"] == "on it"
+
+
+def test_reply_wakes_a_call_from_another_connection(client):
+    first, second = session(client), session(client)
+    rid = call(client, first)["request_id"]
+    with ThreadPoolExecutor() as pool:
+        future = pool.submit(call, client, second, "get_grokbot_reply", request_id=rid, wait_seconds=10)
+        deadline = time.monotonic() + 2
+        while rid not in client.bridge.events and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert rid in client.bridge.events and not future.done()
+        assert client.post("/api/reply/" + rid, headers=auth(R), json={"reply": "done"}).is_success
+        assert future.result(timeout=2)["reply"] == "done"
+
+
+def test_connection_never_carries_an_account(client):
+    rid = call(client, session(client))["request_id"]
+    other = {**session(client, B), "Mcp-Session-Id": "0" * 32}
+    assert call(client, other, "get_grokbot_reply", bad=True, request_id=rid) == "not found"
+    assert call(client, other, "list_grokbot_messages")["messages"] == []
+
+
+def test_refused_requests_are_logged_without_details(client, caplog):
+    h = session(client)
+    assert rpc(client, h, "tools/list").status_code == 200
+    assert client.delete("/mcp", headers=h).status_code == 405  # a normal close
+    assert client.post("/mcp", headers=auth("wrong"), json={}).status_code == 401  # strangers
+    assert "MCP request refused" not in caplog.text
+    bad = client.post("/mcp", headers={**h, "Mcp-Session-Id": "private-id"}, content="private body")
+    assert bad.status_code >= 400
+    assert f"MCP request refused: method=POST status={bad.status_code}" in caplog.text
+    for private in ("private-id", "private body", A):
+        assert private not in caplog.text
+
+
+@pytest.mark.parametrize("status", [400, 413, 429])
+def test_early_refusals_are_logged(client, caplog, status):
+    headers, body = auth(A), b"{}"
+    if status == 400:
+        headers["Content-Length"] = "bad"
+    elif status == 413:
+        body = b"x" * (MAX_MCP_BODY_BYTES + 1)
+    else:
+        client.bridge.rpm = 0
+    assert client.post("/mcp", headers=headers, content=body).status_code == status
+    assert f"MCP request refused: method=POST status={status}" in caplog.text
+    assert A not in caplog.text

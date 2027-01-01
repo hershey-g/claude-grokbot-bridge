@@ -594,7 +594,9 @@ class Bridge:
             "grokbot-messages",
             instructions=INSTRUCTIONS,
             json_response=True,
-            session_idle_timeout=900,
+            # No MCP session to expire: a stored session ID got a 404 after an idle spell or a
+            # restart, which dropped the client's next call. Replies wait in Bridge and SQLite.
+            stateless_http=True,
             transport_security=TransportSecuritySettings(
                 enable_dns_rebinding_protection=True,
                 allowed_hosts=["127.0.0.1:*", "localhost:*", address.host,
@@ -720,18 +722,31 @@ class Bridge:
         async def router(scope, receive, send):
             if scope["type"] == "http" and scope["path"] == "/mcp":
                 request = Request(scope)
+
+                async def observed(message):
+                    # Clients close with DELETE, which a stateless server always refuses.
+                    if (message["type"] == "http.response.start" and message["status"] >= 400
+                            and scope["method"] != "DELETE"):
+                        logger.warning(
+                            "MCP request refused: method=%s status=%s",
+                            scope["method"], message["status"],
+                        )
+                    await send(message)
+
                 account = self.authenticate(request, False)
                 if isinstance(account, JSONResponse):
-                    return await account(scope, receive, send)
+                    # Only a known key can be rate limited. Strangers would flood the log.
+                    known = account.status_code == 429
+                    return await account(scope, receive, observed if known else send)
 
                 too_large = JSONResponse({"error": "Payload Too Large"}, 413)
                 for length in request.headers.getlist("content-length"):
                     if not re.fullmatch("[0-9]+", length):
-                        return await JSONResponse({}, 400)(scope, receive, send)
+                        return await JSONResponse({}, 400)(scope, receive, observed)
                     digits = length.lstrip("0") or "0"
                     if (len(digits) > len(str(MAX_MCP_BODY_BYTES))
                             or int(digits) > MAX_MCP_BODY_BYTES):
-                        return await too_large(scope, receive, send)
+                        return await too_large(scope, receive, observed)
 
                 body = bytearray()
                 while True:
@@ -740,7 +755,7 @@ class Bridge:
                         return
                     chunk = event.get("body", b"")
                     if len(body) + len(chunk) > MAX_MCP_BODY_BYTES:
-                        return await too_large(scope, receive, send)
+                        return await too_large(scope, receive, observed)
                     body.extend(chunk)
                     if not event.get("more_body", False):
                         break
@@ -755,7 +770,7 @@ class Bridge:
                         return {"type": "http.request", "body": bytes(body)}
                     return await receive()
 
-                await apps[account](scope, replay, send)
+                await apps[account](scope, replay, observed)
             else:
                 await routes(scope, receive, send)
 
